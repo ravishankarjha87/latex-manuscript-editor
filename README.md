@@ -142,7 +142,7 @@ sudo dnf group install -y "C Development Tools and Libraries"
 ├── crates/
 │   ├── shared/          # Shared IPC/domain models (ProjectConfig, Diagnostics, AI, Templates)
 │   ├── core/            # Compiler sandbox, Overleaf/ZIP template importer, AI plugins, updater
-│   └── updater-cli/     # Standalone weekly systemd-user TeX Live updater binary
+│   └── updater-cli/     # Standalone weekly TeX Live updater binary (systemd --user / Windows Task Scheduler)
 ├── frontend/            # Leptos (WASM CSR) UI + locally bundled Monaco Editor & PDF.js
 ├── src-tauri/           # Tauri v2 desktop host & IPC commands
 └── sample_manuscript/   # Ready-to-compile multi-file manuscript with vector figure & bibliography
@@ -150,10 +150,29 @@ sudo dnf group install -y "C Development Tools and Libraries"
 
 </details>
 
+<details>
+<summary><strong>5. Running on Windows (Installers, Portable ZIP & Runtime Behavior)</strong></summary>
+
+#### Installing & Launching
+1. Download from the GitHub **Releases** page:
+   - **Installer (`*-setup.exe` or `*.msi`)**: Double-click to install and launch **LaTeX Manuscript Editor** from the Start Menu.
+   - **Portable ZIP (`latex-manuscript-editor-v*-windows-x86_64.zip`)**: Extract anywhere and run `latex-manuscript-editor.exe` (keep `latex-manuscript-updater.exe` in the same folder).
+2. Ensure **TeX Live for Windows** (recommended) or **MiKTeX** (+ Strawberry Perl for `latexmk`) is installed and on `%PATH%`. Windows 10/11 includes **Microsoft Edge WebView2** out of the box.
+
+#### Windows Paths & Behavior
+- **Settings**: `%APPDATA%\latex-manuscript-editor\settings.json`
+- **Lock & App Data**: `%LOCALAPPDATA%\latex-manuscript-editor\texlive.lock`
+- **Default Manuscripts Folder**: `%USERPROFILE%\Documents\LaTeX-Manuscripts`
+- **Compiler Isolation**: Uses `TeX-restricted` mode (`openin_any = p`, `openout_any = p`, `-no-shell-escape`, stripped network proxy environment variables, and hidden background console windows via `CREATE_NO_WINDOW`).
+- **Scheduled TeX Live Updates**: Registering weekly updates in **Settings** configures Windows Task Scheduler (`schtasks`) for `latex-manuscript-updater.exe` with `bin\windows\tlmgr.bat`.
+
+</details>
+
 ---
 
 ## 🚀 Build, Test, and Launch
 
+#### Linux
 ```bash
 # 1. Build the Leptos + Monaco + PDF.js frontend bundle into dist/
 trunk build --config frontend/Trunk.toml --release
@@ -168,6 +187,16 @@ cargo build --workspace --release
 ./target/release/latex-manuscript-editor
 ```
 
+#### Windows (PowerShell — Building Installers from Source)
+```powershell
+rustup target add wasm32-unknown-unknown
+cargo install trunk tauri-cli --locked
+cargo build --release -p latex_manuscript_updater
+cd src-tauri
+cargo tauri build
+```
+*(Generated `.msi` and `-setup.exe` installers appear under `target\release\bundle\`.)*
+
 ---
 
 ## ✅ Interactive First-Run Verification Checklist
@@ -176,4 +205,4 @@ cargo build --workspace --release
 - [ ] Switch **Engine** (`pdfLaTeX` / `XeLaTeX` / `LuaLaTeX`) and **Bib** (`Biber` / `BibTeX`) to match your manuscript.
 - [ ] Click **Compile** and confirm the status bar reports `bubblewrap` (or `TeX-restricted`) isolation with live PDF preview.
 - [ ] Toggle **AI: ON**, select a provider in **Settings**, and test **AI Chat** or **Fix with AI** on a build diagnostic.
-- [ ] Optionally enable per-user TeX Live & weekly `systemd --user` updates in **Settings**.
+- [ ] Optionally enable per-user TeX Live & weekly `systemd --user` (Linux) / Task Scheduler (Windows) updates in **Settings**.
