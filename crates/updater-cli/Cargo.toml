@@ -1,0 +1,15 @@
+[package]
+name = "latex_manuscript_updater"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "latex-manuscript-updater"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+latex_manuscript_core = { path = "../core" }
+latex_manuscript_shared = { path = "../shared" }
+tokio = { version = "1", features = ["full"] }

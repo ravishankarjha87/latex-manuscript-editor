@@ -1,0 +1,23 @@
+\documentclass{styles/phdpaper}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[backend=biber,style=numeric,sorting=none]{biblatex}
+\addbibresource{bibliography/references.bib}
+
+\manuscripttitle{Deterministic Residual Diagnostics for Iterative PhD Benchmarks}
+\author{A. Researcher\corresponding{researcher@university.edu} \\ Department of Computational Sciences}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Reproducible computational manuscripts require tight coupling between formal derivations, empirical figures, and verifiable bibliography entries. This sample multi-file manuscript demonstrates custom document classes, cross-referenced equations, vector PDF figures, and \texttt{biblatex}/\texttt{biber} citations compiled offline.
+\end{abstract}
+
+\input{sections/introduction}
+\input{sections/methods}
+\input{sections/results}
+
+\printbibliography
+\end{document}

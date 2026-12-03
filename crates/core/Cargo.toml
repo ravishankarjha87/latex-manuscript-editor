@@ -1,0 +1,26 @@
+[package]
+name = "latex_manuscript_core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+latex_manuscript_shared = { path = "../shared" }
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+getrandom = "0.4"
+libc = "0.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+similar = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+walkdir = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

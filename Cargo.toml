@@ -1,0 +1,9 @@
+[workspace]
+members = [
+    "crates/shared",
+    "crates/core",
+    "crates/updater-cli",
+    "src-tauri",
+]
+exclude = ["frontend"]
+resolver = "2"

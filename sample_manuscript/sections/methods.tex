@@ -1,0 +1,9 @@
+\section{Methods}
+\label{sec:methods}
+
+Consider the discrete linear system $A u = f$ with mesh size $h > 0$. The residual norm at iteration $k$ satisfies
+\begin{equation}
+\label{eq:residual_decay}
+\| r^{(k)} \|_2 = \| f - A u^{(k)} \|_2 \le \rho^k \| r^{(0)} \|_2,
+\end{equation}
+where $\rho \in (0, 1)$ is the asymptotic contraction factor. Equation~\eqref{eq:residual_decay} motivates the preconditioned diagnostics evaluated in Section~\ref{sec:results}.

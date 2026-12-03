@@ -1,0 +1,13 @@
+/target/
+/frontend/target/
+/dist/
+**/.latex-editor-cache/
+**/*.aux
+**/*.log
+**/*.fls
+**/*.fdb_latexmk
+**/*.bbl
+**/*.blg
+**/*.bcf
+**/*.run.xml
+**/*.synctex.gz
