@@ -62,9 +62,13 @@ flowchart LR
 ## 📦 Interactive Setup Guide
 
 <details open>
-<summary><strong>1. Prerequisites by Linux Distribution (Click to expand/collapse)</strong></summary>
+<summary><strong>1. Prerequisites by OS (Linux & Windows — Click to expand/collapse)</strong></summary>
 
-#### Rust & WASM Frontend Toolchain
+#### Windows 10 / 11 (Prebuilt `.msi` / `-setup.exe` or Source Build)
+- **TeX Distribution (Required for local PDF compilation):** Install [TeX Live for Windows](https://tug.org/texlive/windows.html) (includes `latexmk`, `pdflatex`, `xelatex`, `lualatex`, `biber`, `bibtex`, `tlmgr`) or [MiKTeX](https://miktex.org/) (+ Strawberry Perl for `latexmk`).
+- **Source build prerequisites:** Install Visual Studio Build Tools (*Desktop development with C++*), Rust (`rustup-init.exe` + `rustup target add wasm32-unknown-unknown`), `trunk`, and `tauri-cli`, then run `cargo tauri build` inside `src-tauri/`.
+
+#### Rust & WASM Frontend Toolchain (Linux)
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"

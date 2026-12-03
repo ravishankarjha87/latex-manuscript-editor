@@ -198,7 +198,13 @@ fn detect_installed_class_files(specs: &[BuiltinTemplateSpec]) -> HashSet<String
         }
     }
     let mut found = HashSet::new();
-    if let Ok(out) = Command::new("kpsewhich").args(&unique).output() {
+    let Some(kpsewhich) = crate::find_binary_in_path(None, "kpsewhich") else {
+        return found;
+    };
+    let mut cmd = Command::new(kpsewhich);
+    cmd.args(&unique);
+    crate::configure_background_command(&mut cmd);
+    if let Ok(out) = cmd.output() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout.lines() {
             let trimmed = line.trim();

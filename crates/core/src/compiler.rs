@@ -73,34 +73,25 @@ fn append_bwrap_system_binds(cmd: &mut Command, extra_ro_dirs: &[&Path]) {
 /// Checks whether Bubblewrap (`bwrap`) is installed, permitted to create namespaces,
 /// and able to execute `/bin/sh` and `perl` (required by `latexmk`).
 pub fn probe_bwrap_available() -> bool {
-    let mut cmd = Command::new("bwrap");
-    cmd.arg("--unshare-net");
-    append_bwrap_system_binds(&mut cmd, &[]);
-    cmd.args(["/bin/sh", "-c", "command -v perl >/dev/null"]);
-    match cmd.output() {
-        Ok(out) => out.status.success(),
-        Err(_) => false,
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = Command::new("bwrap");
+        cmd.arg("--unshare-net");
+        append_bwrap_system_binds(&mut cmd, &[]);
+        cmd.args(["/bin/sh", "-c", "command -v perl >/dev/null"]);
+        match cmd.output() {
+            Ok(out) => out.status.success(),
+            Err(_) => false,
+        }
     }
 }
 
 fn find_executable(bin_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
-    if let Some(dir) = bin_dir {
-        if !dir.as_os_str().is_empty() {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Ok(path_var) = env::var("PATH") {
-        for p in env::split_paths(&path_var) {
-            let candidate = p.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    crate::find_binary_in_path(bin_dir, name)
 }
 
 /// Compiles the project's configured main `.tex` file using `latexmk` under
@@ -193,8 +184,10 @@ pub fn compile_project(
         });
     }
 
+    let canon_project = crate::strip_windows_verbatim_prefix(&fs::canonicalize(project_dir)?);
+
     // Prepare isolated texmf.cnf & cache dir
-    let cache_dir = project_dir.join(EDITOR_CACHE_DIR);
+    let cache_dir = canon_project.join(EDITOR_CACHE_DIR);
     fs::create_dir_all(&cache_dir)?;
     let texmf_cnf_dir = cache_dir.join("texmf-cnf");
     fs::create_dir_all(&texmf_cnf_dir)?;
@@ -207,7 +200,6 @@ pub fn compile_project(
     let isolated_home = cache_dir.join("tex-home");
     fs::create_dir_all(&isolated_home)?;
 
-    let canon_project = fs::canonicalize(project_dir)?;
     let main_rel_path = Path::new(&cfg.main_file);
     let main_pdf_rel = main_rel_path.with_extension("pdf");
     let main_pdf_abs = canon_project.join(&main_pdf_rel);
@@ -260,16 +252,26 @@ pub fn compile_project(
             effective_path_parts.push(dir.to_path_buf());
         }
     }
-    effective_path_parts.push(PathBuf::from("/usr/local/bin"));
-    effective_path_parts.push(PathBuf::from("/usr/bin"));
-    effective_path_parts.push(PathBuf::from("/bin"));
-    if Path::new("/usr/bin/vendor_perl").exists() {
-        effective_path_parts.push(PathBuf::from("/usr/bin/vendor_perl"));
+    #[cfg(windows)]
+    {
+        if let Some(host_path) = env::var_os("PATH") {
+            effective_path_parts.extend(env::split_paths(&host_path));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        effective_path_parts.push(PathBuf::from("/usr/local/bin"));
+        effective_path_parts.push(PathBuf::from("/usr/bin"));
+        effective_path_parts.push(PathBuf::from("/bin"));
+        if Path::new("/usr/bin/vendor_perl").exists() {
+            effective_path_parts.push(PathBuf::from("/usr/bin/vendor_perl"));
+        }
     }
     let effective_path = env::join_paths(effective_path_parts)
         .unwrap_or_else(|_| std::ffi::OsString::from("/usr/bin:/bin"));
 
-    let texmfcnf_val = format!("{}:", texmf_cnf_dir.display());
+    let kpathsea_sep = if cfg!(windows) { ';' } else { ':' };
+    let texmfcnf_val = format!("{}{}", texmf_cnf_dir.display(), kpathsea_sep);
     let use_bwrap = probe_bwrap_available();
     let isolation_mode = if use_bwrap {
         "bubblewrap (network disabled, filesystem restricted to project + TeX distribution, no-shell-escape)"
@@ -321,10 +323,21 @@ pub fn compile_project(
     cmd.env("PATH", &effective_path);
     cmd.env("TEXMFCNF", &texmfcnf_val);
     cmd.env("HOME", &isolated_home);
-    cmd.env("TEXINPUTS", format!("{canon_str}//:", canon_str = canon_project.display()));
-    cmd.env("BIBINPUTS", format!("{canon_str}//:", canon_str = canon_project.display()));
-    cmd.env("BSTINPUTS", format!("{canon_str}//:", canon_str = canon_project.display()));
+    cmd.env("USERPROFILE", &isolated_home);
+    cmd.env(
+        "TEXINPUTS",
+        format!("{canon_str}//{kpathsea_sep}", canon_str = canon_project.display()),
+    );
+    cmd.env(
+        "BIBINPUTS",
+        format!("{canon_str}//{kpathsea_sep}", canon_str = canon_project.display()),
+    );
+    cmd.env(
+        "BSTINPUTS",
+        format!("{canon_str}//{kpathsea_sep}", canon_str = canon_project.display()),
+    );
     cmd.env("NO_NETWORK", "1");
+    crate::configure_background_command(&mut cmd);
 
     let output = cmd.output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);

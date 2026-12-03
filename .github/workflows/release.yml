@@ -1,0 +1,130 @@
+name: Release Multi-OS Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Ensure GitHub Release exists before parallel uploads
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create release if missing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "LaTeX Manuscript Editor $TAG" \
+              --notes "Cross-platform Linux & Windows installers for LaTeX Manuscript Editor. See README.md for TeX Live / MiKTeX runtime prerequisites."
+          fi
+
+  build-and-release:
+    needs: prepare-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-24.04
+            os_label: linux-x86_64
+          - platform: windows-latest
+            os_label: windows-x86_64
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & WASM target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install Trunk
+        uses: taiki-e/install-action@trunk
+
+      - name: Install Tauri Linux dependencies
+        if: matrix.platform == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Build frontend WASM bundle
+        run: trunk build --config frontend/Trunk.toml --release
+
+      - name: Build updater CLI binary
+        run: cargo build --release -p latex_manuscript_updater
+
+      - name: Verify Rust crates compile cleanly
+        run: cargo check --workspace --tests
+
+      - name: Build Tauri installers and upload to GitHub Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ needs.prepare-release.outputs.tag }}
+          releaseName: "LaTeX Manuscript Editor ${{ needs.prepare-release.outputs.tag }}"
+          releaseDraft: false
+          prerelease: false
+
+      - name: Package portable Linux archive with updater CLI
+        if: matrix.platform == 'ubuntu-24.04'
+        run: |
+          mkdir -p dist-portable/latex-manuscript-editor-linux
+          cp target/release/latex-manuscript-editor target/release/latex-manuscript-updater README.md dist-portable/latex-manuscript-editor-linux/
+          tar -C dist-portable -czvf latex-manuscript-editor-${{ needs.prepare-release.outputs.tag }}-linux-x86_64.tar.gz latex-manuscript-editor-linux
+          gh release upload "${{ needs.prepare-release.outputs.tag }}" latex-manuscript-editor-${{ needs.prepare-release.outputs.tag }}-linux-x86_64.tar.gz --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Package portable Windows archive with updater CLI
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-portable/latex-manuscript-editor-windows | Out-Null
+          Copy-Item target/release/latex-manuscript-editor.exe, target/release/latex-manuscript-updater.exe, README.md dist-portable/latex-manuscript-editor-windows/
+          Compress-Archive -Path dist-portable/latex-manuscript-editor-windows -DestinationPath "latex-manuscript-editor-${{ needs.prepare-release.outputs.tag }}-windows-x86_64.zip" -Force
+          gh release upload "${{ needs.prepare-release.outputs.tag }}" "latex-manuscript-editor-${{ needs.prepare-release.outputs.tag }}-windows-x86_64.zip" --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

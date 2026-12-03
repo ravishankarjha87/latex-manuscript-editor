@@ -1,6 +1,5 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -37,10 +36,7 @@ impl TexLockGuard {
             .truncate(false)
             .open(lock_path)?;
 
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
-        if rc != 0 {
-            return Err(LockError::Io(std::io::Error::last_os_error()));
-        }
+        file.lock_shared()?;
 
         let meta_path = lock_path.with_extension("active_build");
         if let Ok(mut mf) = File::create(&meta_path) {
@@ -66,13 +62,10 @@ impl TexLockGuard {
             .truncate(false)
             .open(lock_path)?;
 
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN) {
-                return Err(LockError::BuildInProgress);
-            }
-            return Err(LockError::Io(err));
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(LockError::BuildInProgress),
+            Err(TryLockError::Error(err)) => return Err(LockError::Io(err)),
         }
 
         Ok(Self {
@@ -87,9 +80,7 @@ impl Drop for TexLockGuard {
         if let Some(ref meta_path) = self.meta_path {
             let _ = fs::remove_file(meta_path);
         }
-        unsafe {
-            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self._file.unlock();
     }
 }
 

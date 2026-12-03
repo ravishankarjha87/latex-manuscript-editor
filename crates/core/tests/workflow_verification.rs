@@ -17,6 +17,7 @@ use latex_manuscript_shared::{
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -244,6 +245,7 @@ fn resolve_updater_bin() -> PathBuf {
     candidate
 }
 
+#[cfg(unix)]
 #[test]
 fn external_updater_cli_handles_deferred_build_missed_run_failure_and_upgrade() {
     let updater_bin = resolve_updater_bin();

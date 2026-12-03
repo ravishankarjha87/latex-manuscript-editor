@@ -35,20 +35,35 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn from_system_env() -> Self {
-        let home = env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/tmp"));
-        let config_home = env::var("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| home.join(".config"));
-        let data_home = env::var("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| home.join(".local/share"));
+        #[cfg(windows)]
+        {
+            let home = crate::user_home_dir();
+            let config_home = env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+            let data_home = env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join("AppData").join("Local"));
+            let config_dir = config_home.join("latex-manuscript-editor");
+            let data_dir = data_home.join("latex-manuscript-editor");
+            let systemd_user_dir = config_dir.join("scheduler");
+            Self::from_roots(config_dir, data_dir, systemd_user_dir)
+        }
+        #[cfg(not(windows))]
+        {
+            let home = crate::user_home_dir();
+            let config_home = env::var("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| home.join(".config"));
+            let data_home = env::var("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| home.join(".local/share"));
 
-        let config_dir = config_home.join("latex-manuscript-editor");
-        let data_dir = data_home.join("latex-manuscript-editor");
-        let systemd_user_dir = config_home.join("systemd/user");
-        Self::from_roots(config_dir, data_dir, systemd_user_dir)
+            let config_dir = config_home.join("latex-manuscript-editor");
+            let data_dir = data_home.join("latex-manuscript-editor");
+            let systemd_user_dir = config_home.join("systemd/user");
+            Self::from_roots(config_dir, data_dir, systemd_user_dir)
+        }
     }
 
     pub fn from_roots(
@@ -89,7 +104,19 @@ pub fn load_settings(paths: &AppPaths) -> Result<AppSettings, UpdaterError> {
         .as_deref()
         .and_then(|p| Path::new(p).parent())
         .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "/usr/bin".to_string());
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                String::new()
+            } else {
+                "/usr/bin".to_string()
+            }
+        });
+
+    let default_tlmgr_rel = if cfg!(windows) {
+        Path::new("bin").join("windows").join("tlmgr.bat")
+    } else {
+        Path::new("bin").join("x86_64-linux").join("tlmgr")
+    };
 
     let mut settings = AppSettings::default();
     settings.system_os_tex = SystemOsTexConfig {
@@ -104,7 +131,7 @@ pub fn load_settings(paths: &AppPaths) -> Result<AppSettings, UpdaterError> {
             .to_string(),
         tlmgr_path: paths
             .default_managed_texlive_dir()
-            .join("bin/x86_64-linux/tlmgr")
+            .join(default_tlmgr_rel)
             .to_string_lossy()
             .to_string(),
         repository: "https://mirror.ctan.org/systems/texlive/tlnet".to_string(),
@@ -125,36 +152,43 @@ pub fn save_settings(paths: &AppPaths, settings: &AppSettings) -> Result<(), Upd
 }
 
 fn which_tool(name: &str) -> Option<String> {
-    if let Ok(path_var) = env::var("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().to_string());
-            }
-        }
-    }
-    None
+    crate::find_binary_in_path(None, name).map(|p| p.to_string_lossy().to_string())
 }
 
 pub fn detect_linux_distro() -> String {
-    if let Ok(os_release) = fs::read_to_string("/etc/os-release") {
-        for line in os_release.lines() {
-            if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
-                return rest.trim_matches('"').to_string();
-            }
-        }
-        for line in os_release.lines() {
-            if let Some(rest) = line.strip_prefix("ID=") {
-                return rest.trim_matches('"').to_string();
-            }
-        }
+    #[cfg(target_os = "windows")]
+    {
+        return "Windows".to_string();
     }
-    "Linux".to_string()
+    #[cfg(target_os = "macos")]
+    {
+        return "macOS".to_string();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(os_release) = fs::read_to_string("/etc/os-release") {
+            for line in os_release.lines() {
+                if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
+                    return rest.trim_matches('"').to_string();
+                }
+            }
+            for line in os_release.lines() {
+                if let Some(rest) = line.strip_prefix("ID=") {
+                    return rest.trim_matches('"').to_string();
+                }
+            }
+        }
+        "Linux".to_string()
+    }
 }
 
 pub fn os_update_instructions_for_distro(distro: &str) -> String {
     let lower = distro.to_ascii_lowercase();
-    if lower.contains("arch") || lower.contains("manjaro") || lower.contains("endeavour") {
+    if lower.contains("windows") {
+        "On Windows, update TeX Live via TeX Live Manager (`tlmgr update --self --all`) or update MiKTeX via MiKTeX Console.".to_string()
+    } else if lower.contains("macos") {
+        "On macOS, update MacTeX via TeX Live Utility or `sudo tlmgr update --self --all`.".to_string()
+    } else if lower.contains("arch") || lower.contains("manjaro") || lower.contains("endeavour") {
         "OS-managed TeX Live on Arch Linux receives updates via pacman: run `sudo pacman -Syu texlive-meta` (or switch to an app-managed per-user TeX Live installation in Settings for rootless weekly updates).".to_string()
     } else if lower.contains("ubuntu") || lower.contains("debian") || lower.contains("mint") || lower.contains("pop") {
         "OS-managed TeX Live on Debian/Ubuntu receives updates via apt: run `sudo apt update && sudo apt upgrade texlive-full` (or switch to an app-managed per-user TeX Live installation for automatic weekly tlmgr updates).".to_string()
@@ -228,8 +262,13 @@ pub fn configure_app_managed_tex(
     // Locate tlmgr inside the per-user TeX Live root if already present
     let candidate_tlmgr = find_managed_tlmgr(&target_root);
     let installed = candidate_tlmgr.is_some();
+    let default_tlmgr = if cfg!(windows) {
+        target_root.join("bin").join("windows").join("tlmgr.bat")
+    } else {
+        target_root.join("bin/x86_64-linux/tlmgr")
+    };
     let tlmgr_path = candidate_tlmgr
-        .unwrap_or_else(|| target_root.join("bin/x86_64-linux/tlmgr"))
+        .unwrap_or(default_tlmgr)
         .to_string_lossy()
         .to_string();
 
@@ -270,24 +309,33 @@ option_src 0\n",
 }
 
 fn find_managed_tlmgr(root: &Path) -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["tlmgr.bat", "tlmgr.exe", "tlmgr"]
+    } else {
+        &["tlmgr"]
+    };
     let bin_dir = root.join("bin");
     if let Ok(entries) = fs::read_dir(bin_dir) {
         for entry in entries.flatten() {
-            let p = entry.path().join("tlmgr");
-            if p.is_file() {
-                return Some(p);
+            for name in names {
+                let p = entry.path().join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
             }
         }
     }
-    let direct = root.join("tlmgr");
-    if direct.is_file() {
-        return Some(direct);
+    for name in names {
+        let direct = root.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
     }
     None
 }
 
-/// Registers a persistent user-level Linux scheduler (`systemd --user` timer with
-/// `Persistent=true` for missed-run catch-up when the machine was off or editor closed).
+/// Registers a persistent user-level background scheduler (`systemd --user` timer on Linux,
+/// or Task Scheduler / scheduler metadata on Windows).
 pub fn register_user_scheduler(
     paths: &AppPaths,
     updater_binary: &Path,
@@ -298,7 +346,51 @@ pub fn register_user_scheduler(
     let interval = interval_seconds.max(1);
     settings.scheduler.interval_seconds = interval;
 
-    fs::create_dir_all(&paths.systemd_user_dir)?;
+    #[cfg(target_os = "windows")]
+    {
+        fs::create_dir_all(&paths.systemd_user_dir)?;
+        let mut backend = "windows-scheduler-configured".to_string();
+        if activate_systemd {
+            let cmd_line = format!(
+                "\"{}\" --config-dir \"{}\" --data-dir \"{}\" --systemd-dir \"{}\"",
+                updater_binary.display(),
+                paths.config_dir.display(),
+                paths.data_dir.display(),
+                paths.systemd_user_dir.display()
+            );
+            let mut schtasks = Command::new("schtasks");
+            schtasks.args([
+                "/Create",
+                "/F",
+                "/SC",
+                "WEEKLY",
+                "/TN",
+                "LaTeXManuscriptEditorUpdater",
+                "/TR",
+                &cmd_line,
+            ]);
+            crate::configure_background_command(&mut schtasks);
+            if let Ok(out) = schtasks.output() {
+                if out.status.success() {
+                    backend = "windows-task-scheduler (active)".to_string();
+                }
+            }
+        }
+        settings.scheduler.scheduler_backend = backend;
+        settings.scheduler.scheduler_registered = true;
+        if settings.scheduler.first_setup_at.is_none() {
+            let now = Utc::now();
+            settings.scheduler.first_setup_at = Some(now.to_rfc3339());
+            settings.scheduler.next_scheduled_update =
+                Some((now + Duration::seconds(interval as i64)).to_rfc3339());
+        }
+        save_settings(paths, &settings)?;
+        return Ok(settings);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::create_dir_all(&paths.systemd_user_dir)?;
 
     let service_path = paths.systemd_user_dir.join(SYSTEMD_SERVICE_NAME);
     let timer_path = paths.systemd_user_dir.join(SYSTEMD_TIMER_NAME);
@@ -367,6 +459,7 @@ WantedBy=timers.target\n",
     }
     save_settings(paths, &settings)?;
     Ok(settings)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -401,6 +494,7 @@ impl TlmgrRunner for SystemTlmgrRunner {
         // Restrict tlmgr strictly to the app-managed TeX Live tree, never project files
         cmd.env("TEXLIVE_INSTALL_PREFIX", managed_root);
         cmd.current_dir(managed_root);
+        crate::configure_background_command(&mut cmd);
         let out = cmd.output()?;
         Ok(TlmgrCommandOutput {
             success: out.status.success(),

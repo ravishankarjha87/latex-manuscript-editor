@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 use std::env;
-use std::process::Command;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -442,13 +441,7 @@ pub async fn start_gemini_oauth_login(
         client_secret,
         &settings.gemini_oauth_auth_url,
         &settings.gemini_oauth_token_url,
-        |url| {
-            Command::new("xdg-open")
-                .arg(url)
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| format!("Could not launch browser via xdg-open: {e}"))
-        },
+        |url| crate::open_url_in_browser(url),
     )
     .await
 }

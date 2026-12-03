@@ -9,12 +9,11 @@ use latex_manuscript_core::{
     delete_project_file, detect_system_tex, ensure_valid_gemini_oauth_token, export_compiled_pdf,
     export_project_zip, extract_paper_outline, import_project_zip, import_template_from_url,
     is_update_due, list_overleaf_template_catalog, list_project_files, load_or_init_config,
-    load_settings,
-    open_project, read_project_file, register_user_scheduler, rename_project_file,
-    run_ai_assist_with_plugin, run_ai_chat_with_plugin, run_update_cycle,
+    load_settings, open_project, open_url_in_browser, read_project_file, register_user_scheduler,
+    rename_project_file, run_ai_assist_with_plugin, run_ai_chat_with_plugin, run_update_cycle,
     safe_resolve_project_path, save_settings, set_compiler_options, set_main_file,
-    set_updates_paused, start_gemini_oauth_login, write_project_file, AiPluginConfig, AppPaths,
-    SystemTlmgrRunner,
+    set_updates_paused, start_gemini_oauth_login, user_home_dir, write_project_file,
+    AiPluginConfig, AppPaths, SystemTlmgrRunner,
 };
 use latex_manuscript_shared::{
     AiChatRequest, AiChatResponse, AiChatTurn, AiProviderKind, AiProviderStatus, AiRequest,
@@ -33,21 +32,25 @@ struct AppState {
 }
 
 fn updater_binary_path() -> PathBuf {
+    let bin_name = if cfg!(windows) {
+        "latex-manuscript-updater.exe"
+    } else {
+        "latex-manuscript-updater"
+    };
     if let Ok(exe) = env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let sibling = dir.join("latex-manuscript-updater");
+            let sibling = dir.join(bin_name);
             if sibling.is_file() {
                 return sibling;
             }
         }
     }
-    PathBuf::from("latex-manuscript-updater")
+    PathBuf::from(bin_name)
 }
 
 #[tauri::command]
 fn get_default_projects_dir() -> Result<String, String> {
-    let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let dir = PathBuf::from(home).join("Documents/LaTeX-Manuscripts");
+    let dir = user_home_dir().join("Documents").join("LaTeX-Manuscripts");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.to_string_lossy().to_string())
 }
@@ -421,18 +424,13 @@ fn sign_out_gemini_oauth_cmd(state: State<'_, AppState>) -> Result<AppSettings, 
 
 #[tauri::command]
 fn open_external_url_cmd(url: String) -> Result<(), String> {
-    const ALLOWED_URLS: [&str; 2] = [
-        "https://aistudio.google.com/apikey",
-        "https://console.cloud.google.com/apis/credentials",
-    ];
-    if !ALLOWED_URLS.contains(&url.as_str()) {
+    let allowed = url == "https://aistudio.google.com/apikey"
+        || url == "https://console.cloud.google.com/apis/credentials"
+        || url.starts_with("https://www.overleaf.com/");
+    if !allowed {
         return Err("URL is not in the allowed external documentation/auth list.".to_string());
     }
-    std::process::Command::new("xdg-open")
-        .arg(&url)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to open browser via xdg-open: {e}"))
+    open_url_in_browser(&url)
 }
 
 #[tauri::command]
