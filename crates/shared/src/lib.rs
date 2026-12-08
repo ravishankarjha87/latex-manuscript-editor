@@ -583,3 +583,12 @@ pub struct TemplateCatalogItem {
     pub tags: Vec<String>,
     pub class_installed: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PdfSyncTarget {
+    pub file: String,
+    pub line: u32,
+    pub column: Option<u32>,
+    pub matched_text: Option<String>,
+    pub method: String,
+}

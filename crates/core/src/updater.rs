@@ -370,8 +370,12 @@ pub fn register_user_scheduler(
                 &cmd_line,
             ]);
             crate::configure_background_command(&mut schtasks);
-            if let Ok(out) = schtasks.output() {
-                if out.status.success() {
+            if let Ok(out) = crate::run_command_managed(
+                schtasks,
+                std::time::Duration::from_secs(10),
+                64 * 1024,
+            ) {
+                if out.status.is_some_and(|s| s.success()) {
                     backend = "windows-task-scheduler (active)".to_string();
                 }
             }
@@ -432,14 +436,15 @@ WantedBy=timers.target\n",
     let mut registered = true;
 
     if activate_systemd {
-        let reload = Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .output();
-        let enable = Command::new("systemctl")
-            .args(["--user", "enable", "--now", SYSTEMD_TIMER_NAME])
-            .output();
+        let mut reload_cmd = Command::new("systemctl");
+        reload_cmd.args(["--user", "daemon-reload"]);
+        let mut enable_cmd = Command::new("systemctl");
+        enable_cmd.args(["--user", "enable", "--now", SYSTEMD_TIMER_NAME]);
+        let timeout = std::time::Duration::from_secs(10);
+        let reload = crate::run_command_managed(reload_cmd, timeout, 64 * 1024);
+        let enable = crate::run_command_managed(enable_cmd, timeout, 64 * 1024);
         if let (Ok(r), Ok(e)) = (reload, enable) {
-            if r.status.success() && e.status.success() {
+            if r.status.is_some_and(|s| s.success()) && e.status.is_some_and(|s| s.success()) {
                 backend = "systemd-user (active)".to_string();
                 registered = true;
             } else {
@@ -495,11 +500,22 @@ impl TlmgrRunner for SystemTlmgrRunner {
         cmd.env("TEXLIVE_INSTALL_PREFIX", managed_root);
         cmd.current_dir(managed_root);
         crate::configure_background_command(&mut cmd);
-        let out = cmd.output()?;
+        let out = crate::run_command_managed(
+            cmd,
+            std::time::Duration::from_secs(300),
+            2 * 1024 * 1024,
+        )?;
+        let stderr = if out.timed_out {
+            let mut s = String::from_utf8_lossy(&out.stderr).to_string();
+            s.push_str("\ntlmgr update timed out after 300s and was terminated.");
+            s
+        } else {
+            String::from_utf8_lossy(&out.stderr).to_string()
+        };
         Ok(TlmgrCommandOutput {
-            success: out.status.success(),
+            success: out.status.is_some_and(|s| s.success()) && !out.timed_out && !out.aborted_for_shutdown,
             stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+            stderr,
         })
     }
 }

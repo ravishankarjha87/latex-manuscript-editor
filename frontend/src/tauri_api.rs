@@ -1,8 +1,9 @@
 use js_sys::Function;
 use latex_manuscript_shared::{
     AiChatResponse, AiChatTurn, AiProviderKind, AiProviderStatus, AiRequest, AiResponse,
-    AppSettings, BibBackend, CompileResult, Diagnostic, FileEntry, PatchHunk, ProjectConfig,
-    ProjectSummary, TemplateCatalogItem, TexDetectionReport, TexEngine, UpdateRunResult,
+    AppSettings, BibBackend, CompileResult, Diagnostic, FileEntry, PaperOutlineSummary, PatchHunk,
+    PdfSyncTarget, ProjectConfig, ProjectSummary, TemplateCatalogItem, TexDetectionReport,
+    TexEngine, UpdateRunResult,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
@@ -28,8 +29,14 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "LatexMonacoBridge"], js_name = applyContentPreservingUndo)]
     pub fn monaco_apply_content_preserving_undo(new_content: &str);
 
+    #[wasm_bindgen(js_namespace = ["window", "LatexMonacoBridge"], js_name = setProjectSymbols)]
+    fn monaco_set_project_symbols_raw(symbols: JsValue);
+
     #[wasm_bindgen(js_namespace = ["window", "LatexMonacoBridge"], js_name = revealLine)]
     pub fn monaco_reveal_line(line: u32);
+
+    #[wasm_bindgen(js_namespace = ["window", "LatexMonacoBridge"], js_name = revealAndHighlightLine)]
+    pub fn monaco_reveal_and_highlight_line(line: u32, matched_text: &str);
 
     #[wasm_bindgen(js_namespace = ["window", "LatexMonacoBridge"], js_name = triggerUndo)]
     pub fn monaco_trigger_undo();
@@ -40,8 +47,14 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "LatexMonacoBridge"], js_name = triggerFindReplace)]
     pub fn monaco_trigger_find_replace();
 
-    #[wasm_bindgen(js_namespace = ["window", "LatexMonacoBridge"], js_name = onChange)]
-    pub fn monaco_on_change(cb: &Function);
+    #[wasm_bindgen(js_namespace = ["window", "LatexMonacoBridge"], js_name = cancelPendingAutosave)]
+    pub fn monaco_cancel_pending_autosave();
+
+    #[wasm_bindgen(js_namespace = ["window", "LatexMonacoBridge"], js_name = onDirty)]
+    pub fn monaco_on_dirty(cb: &Function);
+
+    #[wasm_bindgen(js_namespace = ["window", "LatexMonacoBridge"], js_name = onAutosave)]
+    pub fn monaco_on_autosave(cb: &Function);
 
     #[wasm_bindgen(js_namespace = ["window", "LatexMonacoBridge"], js_name = onSelectionChange)]
     pub fn monaco_on_selection_change(cb: &Function);
@@ -49,19 +62,50 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "LatexPdfBridge"], js_name = loadPdfFromBase64)]
     fn pdf_load_from_base64_raw(b64: &str, container_id: &str) -> js_sys::Promise;
 
+    #[wasm_bindgen(js_namespace = ["window", "LatexPdfBridge"], js_name = loadPdfFromProject)]
+    fn pdf_load_from_project_raw(project_dir: &str, container_id: &str) -> js_sys::Promise;
+
     #[wasm_bindgen(js_namespace = ["window", "LatexPdfBridge"], js_name = setZoom)]
     fn pdf_set_zoom_raw(scale: f64, container_id: &str) -> js_sys::Promise;
 
     #[wasm_bindgen(js_namespace = ["window", "LatexPdfBridge"], js_name = getZoom)]
     pub fn pdf_get_zoom() -> f64;
+
+    #[wasm_bindgen(js_namespace = ["window", "LatexPdfBridge"], js_name = onSyncToSource)]
+    pub fn pdf_on_sync_to_source(cb: &Function);
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct PdfSyncEvent {
+    pub page: u32,
+    pub pdf_x_pt: f64,
+    pub pdf_y_pt: f64,
+    pub selected_text: String,
+}
+
+pub fn monaco_set_project_symbols(outline: &PaperOutlineSummary) {
+    if let Ok(val) = serde_wasm_bindgen::to_value(outline) {
+        monaco_set_project_symbols_raw(val);
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
 pub struct SelectionInfo {
     pub text: String,
     pub start_offset: usize,
     pub end_offset: usize,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionSummary {
+    pub has_selection: bool,
+    pub selected_length: usize,
     pub start_line: u32,
     pub end_line: u32,
 }
@@ -76,6 +120,13 @@ pub async fn pdf_load_from_base64(b64: &str, container_id: &str) -> Result<(), S
         .await
         .map(|_| ())
         .map_err(|e| format!("{e:?}"))
+}
+
+pub async fn pdf_load_from_project(project_dir: &str, container_id: &str) -> Result<u32, String> {
+    let val = JsFuture::from(pdf_load_from_project_raw(project_dir, container_id))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(val.as_f64().unwrap_or(0.0) as u32)
 }
 
 pub async fn pdf_set_zoom(scale: f64, container_id: &str) -> Result<f64, String> {
@@ -323,8 +374,43 @@ pub async fn compile_project(project_dir: &str) -> Result<CompileResult, String>
     invoke("compile_project_cmd", &ProjectDirArgs { project_dir }).await
 }
 
+#[allow(dead_code)]
 pub async fn read_compiled_pdf_base64(project_dir: &str) -> Result<Option<String>, String> {
     invoke("read_compiled_pdf_base64_cmd", &ProjectDirArgs { project_dir }).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SyncPdfArgs<'a> {
+    project_dir: &'a str,
+    page: u32,
+    pdf_x_pt: f64,
+    pdf_y_pt: f64,
+    selected_text: &'a str,
+}
+
+pub async fn sync_pdf_to_source(
+    project_dir: &str,
+    page: u32,
+    pdf_x_pt: f64,
+    pdf_y_pt: f64,
+    selected_text: &str,
+) -> Result<Option<PdfSyncTarget>, String> {
+    invoke(
+        "sync_pdf_to_source_cmd",
+        &SyncPdfArgs {
+            project_dir,
+            page,
+            pdf_x_pt,
+            pdf_y_pt,
+            selected_text,
+        },
+    )
+    .await
+}
+
+pub async fn get_project_symbols(project_dir: &str) -> Result<PaperOutlineSummary, String> {
+    invoke("get_project_symbols_cmd", &ProjectDirArgs { project_dir }).await
 }
 
 #[derive(Serialize)]

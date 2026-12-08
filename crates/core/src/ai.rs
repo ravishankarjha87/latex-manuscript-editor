@@ -10,7 +10,6 @@ use latex_manuscript_shared::{
     DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_BASE_URL,
 };
 use regex::Regex;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
@@ -318,8 +317,13 @@ where
 
     launch_browser(parsed_auth.as_str()).map_err(AiError::OAuthFailed)?;
 
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(180), listener.accept())
-        .await
+    let accept_res = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(180), listener.accept()) => res,
+        _ = crate::wait_for_app_shutdown() => {
+            return Err(AiError::OAuthFailed("Sign-in cancelled because the application is closing.".to_string()));
+        }
+    };
+    let (mut stream, _) = accept_res
         .map_err(|_| AiError::OAuthFailed("Timed out waiting for browser OAuth callback.".to_string()))?
         .map_err(|e| AiError::OAuthFailed(format!("Callback accept error: {e}")))?;
 
@@ -383,7 +387,7 @@ where
         token_url.trim()
     };
 
-    let client = Client::builder().timeout(Duration::from_secs(20)).build()?;
+    let client = crate::shared_http_client()?;
     let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "authorization_code"),
         ("code", &code),
@@ -396,7 +400,12 @@ where
         form.push(("client_secret", csec));
     }
 
-    let tok_resp = client.post(tok_endpoint).form(&form).send().await?;
+    let tok_resp = client
+        .post(tok_endpoint)
+        .timeout(Duration::from_secs(20))
+        .form(&form)
+        .send()
+        .await?;
     if !tok_resp.status().is_success() {
         let status = tok_resp.status().as_u16();
         let body = tok_resp.text().await.unwrap_or_default();
@@ -477,7 +486,7 @@ pub async fn ensure_valid_gemini_oauth_token(
     } else {
         settings.gemini_oauth_token_url.trim()
     };
-    let client = Client::builder().timeout(Duration::from_secs(20)).build()?;
+    let client = crate::shared_http_client()?;
     let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", settings.gemini_oauth_refresh_token.trim()),
@@ -488,7 +497,12 @@ pub async fn ensure_valid_gemini_oauth_token(
         form.push(("client_secret", csec));
     }
 
-    let resp = client.post(tok_endpoint).form(&form).send().await?;
+    let resp = client
+        .post(tok_endpoint)
+        .timeout(Duration::from_secs(20))
+        .form(&form)
+        .send()
+        .await?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
         let body = resp.text().await.unwrap_or_default();
@@ -512,7 +526,7 @@ pub async fn ensure_valid_gemini_oauth_token(
 /// Checks whether Ollama is running at `base_url` and returns installed compatible models.
 pub async fn check_ollama_status(base_url: &str) -> OllamaStatus {
     let trimmed = base_url.trim_end_matches('/');
-    let client = match Client::builder().timeout(Duration::from_secs(3)).build() {
+    let client = match crate::shared_http_client() {
         Ok(c) => c,
         Err(e) => {
             return OllamaStatus {
@@ -525,7 +539,7 @@ pub async fn check_ollama_status(base_url: &str) -> OllamaStatus {
     };
 
     let url = format!("{trimmed}/api/tags");
-    match client.get(&url).send().await {
+    match client.get(&url).timeout(Duration::from_secs(3)).send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<OllamaTagsResponse>().await {
             Ok(tags) => OllamaStatus {
                 connected: true,
@@ -592,7 +606,7 @@ pub async fn check_gemini_status_with_auth(
         };
     }
 
-    let client = match Client::builder().timeout(Duration::from_secs(5)).build() {
+    let client = match crate::shared_http_client() {
         Ok(c) => c,
         Err(e) => {
             return AiProviderStatus {
@@ -607,9 +621,15 @@ pub async fn check_gemini_status_with_auth(
 
     let url = format!("{trimmed}/v1beta/models");
     let req_builder = if use_bearer {
-        client.get(&url).bearer_auth(&credential)
+        client
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .bearer_auth(&credential)
     } else {
-        client.get(&url).header("x-goog-api-key", &credential)
+        client
+            .get(&url)
+            .timeout(Duration::from_secs(5))
+            .header("x-goog-api-key", &credential)
     };
 
     match req_builder.send().await {
@@ -678,7 +698,7 @@ pub async fn check_openai_status(base_url: &str, api_key: &str) -> AiProviderSta
     } else {
         base_url.trim().trim_end_matches('/')
     };
-    let client = match Client::builder().timeout(Duration::from_secs(4)).build() {
+    let client = match crate::shared_http_client() {
         Ok(c) => c,
         Err(e) => {
             return AiProviderStatus {
@@ -692,7 +712,7 @@ pub async fn check_openai_status(base_url: &str, api_key: &str) -> AiProviderSta
     };
 
     let url = format!("{trimmed}/models");
-    let mut rb = client.get(&url);
+    let mut rb = client.get(&url).timeout(Duration::from_secs(4));
     if !api_key.trim().is_empty() {
         rb = rb.bearer_auth(api_key.trim());
     }
@@ -937,7 +957,8 @@ async fn call_provider_messages(
     system: &str,
     messages: &[(ChatRole, String)],
 ) -> Result<String, AiError> {
-    let client = Client::builder().timeout(Duration::from_secs(120)).build()?;
+    let client = crate::shared_http_client()?;
+    let req_timeout = Duration::from_secs(120);
 
     match provider {
         AiProviderKind::Ollama => {
@@ -962,7 +983,13 @@ async fn call_provider_messages(
                 options: OllamaOptions { temperature: 0.2 },
             };
             let url = format!("{trimmed}/api/generate");
-            let resp = client.post(&url).json(&payload).send().await.map_err(|e| {
+            let resp = client
+                .post(&url)
+                .timeout(req_timeout)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| {
                 AiError::Offline {
                     url: trimmed.to_string(),
                     reason: e.to_string(),
@@ -1017,7 +1044,7 @@ async fn call_provider_messages(
                 contents,
                 generation_config: GeminiGenerationConfig { temperature: 0.2 },
             };
-            let rb = client.post(&url).json(&payload);
+            let rb = client.post(&url).timeout(req_timeout).json(&payload);
             let rb = if use_bearer {
                 rb.bearer_auth(&credential)
             } else {
@@ -1071,7 +1098,7 @@ async fn call_provider_messages(
                 messages: api_msgs,
                 temperature: 0.2,
             };
-            let mut rb = client.post(&url).json(&payload);
+            let mut rb = client.post(&url).timeout(req_timeout).json(&payload);
             if !cfg.openai_api_key.trim().is_empty() {
                 rb = rb.bearer_auth(cfg.openai_api_key.trim());
             }

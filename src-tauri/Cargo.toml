@@ -1,7 +1,9 @@
 [package]
 name = "latex-manuscript-editor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+authors = ["Ravi@DIT"]
+description = "LaTeX Manuscript Editor — Developed by Ravi@DIT"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

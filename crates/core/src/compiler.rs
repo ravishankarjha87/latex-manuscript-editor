@@ -4,7 +4,8 @@ use crate::project::{
     EDITOR_CACHE_DIR, LAST_GOOD_PDF_NAME,
 };
 use latex_manuscript_shared::{
-    BibBackend, CompileResult, Diagnostic, DiagnosticCategory, DiagnosticSeverity, TexEngine,
+    BibBackend, CompileResult, Diagnostic, DiagnosticCategory, DiagnosticSeverity, PdfSyncTarget,
+    TexEngine,
 };
 use regex::Regex;
 use std::collections::HashSet;
@@ -12,8 +13,16 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use thiserror::Error;
+
+const COMPILE_TIMEOUT: Duration = Duration::from_secs(180);
+const BWRAP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RETURNED_LOG_BYTES: usize = 256 * 1024;
+
+static BWRAP_AVAILABLE_CACHE: OnceLock<bool> = OnceLock::new();
 
 #[derive(Debug, Error)]
 pub enum CompilerError {
@@ -73,21 +82,23 @@ fn append_bwrap_system_binds(cmd: &mut Command, extra_ro_dirs: &[&Path]) {
 /// Checks whether Bubblewrap (`bwrap`) is installed, permitted to create namespaces,
 /// and able to execute `/bin/sh` and `perl` (required by `latexmk`).
 pub fn probe_bwrap_available() -> bool {
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut cmd = Command::new("bwrap");
-        cmd.arg("--unshare-net");
-        append_bwrap_system_binds(&mut cmd, &[]);
-        cmd.args(["/bin/sh", "-c", "command -v perl >/dev/null"]);
-        match cmd.output() {
-            Ok(out) => out.status.success(),
-            Err(_) => false,
+    *BWRAP_AVAILABLE_CACHE.get_or_init(|| {
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
-    }
+        #[cfg(target_os = "linux")]
+        {
+            let mut cmd = Command::new("bwrap");
+            cmd.arg("--unshare-net");
+            append_bwrap_system_binds(&mut cmd, &[]);
+            cmd.args(["/bin/sh", "-c", "command -v perl >/dev/null"]);
+            match crate::run_command_managed(cmd, BWRAP_PROBE_TIMEOUT, 4096) {
+                Ok(out) => out.status.is_some_and(|s| s.success()),
+                Err(_) => false,
+            }
+        }
+    })
 }
 
 fn find_executable(bin_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
@@ -211,7 +222,7 @@ pub fn compile_project(
     }
 
     let engine_cmd = format!(
-        "{} -interaction=nonstopmode -halt-on-error -file-line-error -no-shell-escape %O %S",
+        "{} -interaction=nonstopmode -halt-on-error -file-line-error -synctex=1 -no-shell-escape %O %S",
         cfg.engine.as_str()
     );
 
@@ -339,21 +350,22 @@ pub fn compile_project(
     cmd.env("NO_NETWORK", "1");
     crate::configure_background_command(&mut cmd);
 
-    let output = cmd.output()?;
+    let output = crate::run_command_managed(cmd, COMPILE_TIMEOUT, MAX_CAPTURE_BYTES)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     // Also include the main .log / .blg file content if available for rich diagnostics
     let tex_log_path = canon_project.join(main_rel_path.with_extension("log"));
-    let tex_log_text = fs::read_to_string(&tex_log_path).unwrap_or_default();
+    let tex_log_text = read_text_capped(&tex_log_path, MAX_CAPTURE_BYTES);
     let blg_path = canon_project.join(main_rel_path.with_extension("blg"));
-    let blg_text = fs::read_to_string(&blg_path).unwrap_or_default();
+    let blg_text = read_text_capped(&blg_path, 512 * 1024);
 
     let combined_log = format!(
         "=== Isolation: {isolation_mode} ===\n\n{stdout}\n{stderr}\n--- TeX Log ---\n{tex_log_text}\n{blg_text}"
     );
 
-    let success = output.status.success() && main_pdf_abs.is_file();
+    let exit_ok = output.status.is_some_and(|s| s.success()) && !output.timed_out && !output.aborted_for_shutdown;
+    let success = exit_ok && main_pdf_abs.is_file();
     let mut pdf_updated = false;
     if success {
         fs::copy(&main_pdf_abs, &last_good_abs)?;
@@ -363,12 +375,28 @@ pub fn compile_project(
     }
 
     let mut diagnostics = pre_diagnostics;
+    if output.timed_out {
+        diagnostics.push(Diagnostic {
+            file: Some(cfg.main_file.clone()),
+            line: None,
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::General,
+            message: format!(
+                "Compilation timed out after {} seconds and was terminated.",
+                COMPILE_TIMEOUT.as_secs()
+            ),
+            hint: Some(
+                "Check for infinite TeX macro loops or unresponsive packages, then recompile."
+                    .to_string(),
+            ),
+        });
+    }
     diagnostics.extend(parse_compile_log(&combined_log, &canon_project));
     if !success && diagnostics.is_empty() {
         diagnostics.extend(fallback_failure_diagnostics(
             &stdout,
             &stderr,
-            output.status.code(),
+            output.status.and_then(|s| s.code()),
             &isolation_mode,
         ));
     }
@@ -384,9 +412,38 @@ pub fn compile_project(
         pdf_updated,
         has_pdf,
         diagnostics,
-        raw_log: combined_log,
+        raw_log: truncate_log_tail(&combined_log, MAX_RETURNED_LOG_BYTES),
         duration_ms: started.elapsed().as_millis() as u64,
     })
+}
+
+fn read_text_capped(path: &Path, max_bytes: usize) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    if bytes.len() <= max_bytes {
+        return String::from_utf8_lossy(&bytes).into_owned();
+    }
+    let slice = &bytes[bytes.len() - max_bytes..];
+    format!(
+        "[... earlier log truncated ({} bytes omitted) ...]\n{}",
+        bytes.len() - max_bytes,
+        String::from_utf8_lossy(slice)
+    )
+}
+
+fn truncate_log_tail(log: &str, max_bytes: usize) -> String {
+    if log.len() <= max_bytes {
+        return log.to_string();
+    }
+    let mut start = log.len() - max_bytes;
+    while start < log.len() && !log.is_char_boundary(start) {
+        start += 1;
+    }
+    format!(
+        "[... earlier compiler output truncated ({start} bytes omitted) ...]\n{}",
+        &log[start..]
+    )
 }
 
 /// Parses TeX, latexmk, and Biber/BibTeX output into clickable diagnostics,
@@ -709,6 +766,304 @@ fn push_unique(
     }
 }
 
+fn normalize_text_for_sync_match(raw: &str) -> String {
+    // Strip LaTeX line comments (unescaped %), braces, common commands, and extra whitespace
+    let mut no_comment = String::with_capacity(raw.len());
+    let mut prev_bs = false;
+    for ch in raw.chars() {
+        if ch == '%' && !prev_bs {
+            break;
+        }
+        prev_bs = ch == '\\' && !prev_bs;
+        no_comment.push(ch);
+    }
+
+    let mut cleaned = String::with_capacity(no_comment.len());
+    let mut chars = no_comment.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            // Skip command name like \textbf, \emph, \cite, etc. (keep brace contents)
+            let mut cmd_name = String::new();
+            while let Some(&nc) = chars.peek() {
+                if nc.is_ascii_alphabetic() {
+                    cmd_name.push(nc);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if cmd_name.is_empty() {
+                // Escaped punctuation (e.g. \%, \&, \_)
+                if let Some(esc) = chars.next() {
+                    cleaned.push(esc);
+                }
+            } else {
+                cleaned.push(' ');
+            }
+        } else if matches!(c, '{' | '}' | '$' | '~' | '[' | ']' | '&') {
+            cleaned.push(' ');
+        } else if c.is_alphanumeric() || c == '-' || c == '\'' || c == '.' || c == ',' {
+            for lc in c.to_lowercase() {
+                cleaned.push(lc);
+            }
+        } else {
+            cleaned.push(' ');
+        }
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn resolve_synctex_input_rel(raw_input: &str, canon_project: &Path) -> Option<String> {
+    let trimmed = raw_input.trim().replace('\\', "/");
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(&trimmed);
+    let rel = if p.is_absolute() {
+        let stripped = crate::strip_windows_verbatim_prefix(p);
+        let canon_inp = fs::canonicalize(&stripped).unwrap_or(stripped);
+        canon_inp
+            .strip_prefix(canon_project)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/")
+    } else {
+        trimmed.trim_start_matches("./").to_string()
+    };
+    if let Ok(resolved) = safe_resolve_project_path(canon_project, &rel) {
+        if resolved.is_file() {
+            return Some(rel);
+        }
+    }
+    None
+}
+
+fn score_line_against_query(norm_line: &str, norm_query: &str, query_words: &[&str]) -> usize {
+    if norm_line.is_empty() || norm_query.is_empty() {
+        return 0;
+    }
+    if norm_query.len() >= 4 && norm_line.contains(norm_query) {
+        return 10_000 + norm_query.len();
+    }
+    if query_words.is_empty() {
+        return 0;
+    }
+    let line_words: HashSet<&str> = norm_line.split_whitespace().collect();
+    let matched = query_words
+        .iter()
+        .filter(|w| w.len() >= 2 && line_words.contains(**w))
+        .count();
+    if matched == 0 {
+        return 0;
+    }
+    if query_words.len() == 1 {
+        let w = query_words[0];
+        if w.len() >= 4 && line_words.contains(w) {
+            return 500 + w.len();
+        }
+        return 0;
+    }
+    let coverage = (matched * 1000) / query_words.len();
+    if matched >= 2 || coverage >= 500 {
+        coverage + matched * 50
+    } else {
+        0
+    }
+}
+
+fn refine_line_in_file(
+    file_path: &Path,
+    synctex_line: u32,
+    selected_text: &str,
+) -> Option<u32> {
+    let norm_query = normalize_text_for_sync_match(selected_text);
+    if norm_query.len() < 3 {
+        return None;
+    }
+    let content = fs::read_to_string(file_path).ok()?;
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let query_words: Vec<&str> = norm_query.split_whitespace().collect();
+    let idx0 = (synctex_line as usize).saturating_sub(1);
+    let lo = idx0.saturating_sub(10);
+    let hi = (idx0 + 11).min(lines.len());
+
+    let mut best: Option<(usize, u32)> = None;
+    for i in lo..hi {
+        let norm_line = normalize_text_for_sync_match(lines[i]);
+        let score = score_line_against_query(&norm_line, &norm_query, &query_words);
+        if score > 0 {
+            let dist = idx0.abs_diff(i);
+            let adj_score = score.saturating_sub(dist * 5);
+            if best.is_none_or(|(bs, _)| adj_score > bs) {
+                best = Some((adj_score, (i + 1) as u32));
+            }
+        }
+    }
+    best.map(|(_, ln)| ln)
+}
+
+fn search_project_tex_for_text(
+    canon_project: &Path,
+    main_file: &str,
+    selected_text: &str,
+) -> Option<PdfSyncTarget> {
+    let norm_query = normalize_text_for_sync_match(selected_text);
+    if norm_query.len() < 2 {
+        return None;
+    }
+    let query_words: Vec<&str> = norm_query.split_whitespace().collect();
+    let entries = crate::project::list_project_files(canon_project).ok()?;
+    let mut tex_paths: Vec<String> = entries
+        .into_iter()
+        .filter(|e| !e.is_dir && matches!(e.kind, latex_manuscript_shared::FileKind::Tex))
+        .map(|e| e.path)
+        .collect();
+    tex_paths.sort_by_key(|p| if p == main_file { 0 } else { 1 });
+
+    let mut best: Option<(usize, String, u32)> = None;
+    for rel in tex_paths {
+        let Ok(abs) = safe_resolve_project_path(canon_project, &rel) else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(&abs) else {
+            continue;
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            let norm_line = normalize_text_for_sync_match(line);
+            if norm_line.is_empty() {
+                continue;
+            }
+            let score = score_line_against_query(&norm_line, &norm_query, &query_words);
+            if score > 0 && best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+                best = Some((score, rel.clone(), (i + 1) as u32));
+            }
+            if i + 1 < lines.len() {
+                let norm_next = normalize_text_for_sync_match(lines[i + 1]);
+                if !norm_next.is_empty() {
+                    let joined = format!("{norm_line} {norm_next}");
+                    let pair_score =
+                        score_line_against_query(&joined, &norm_query, &query_words)
+                            .saturating_sub(1);
+                    if pair_score > 0 && best.as_ref().is_none_or(|(bs, _, _)| pair_score > *bs) {
+                        best = Some((pair_score, rel.clone(), (i + 1) as u32));
+                    }
+                }
+            }
+        }
+    }
+
+    best.map(|(_, file, line)| PdfSyncTarget {
+        file,
+        line,
+        column: None,
+        matched_text: Some(selected_text.trim().to_string()),
+        method: "text-search".to_string(),
+    })
+}
+
+/// Resolves a PDF page coordinate and/or selected PDF text back to the corresponding
+/// `.tex` file and 1-based line number using SyncTeX first, with a source text-search fallback.
+pub fn resolve_pdf_to_latex_source(
+    project_dir: &Path,
+    tex_bin_dir: Option<&Path>,
+    page: u32,
+    pdf_x_pt: f64,
+    pdf_y_pt: f64,
+    selected_text: &str,
+) -> Result<Option<PdfSyncTarget>, CompilerError> {
+    let canon_project = crate::strip_windows_verbatim_prefix(&fs::canonicalize(project_dir)?);
+    let cfg = load_or_init_config(&canon_project)?;
+    let main_pdf_rel = Path::new(&cfg.main_file).with_extension("pdf");
+    let main_pdf_abs = canon_project.join(&main_pdf_rel);
+
+    if page >= 1 && main_pdf_abs.is_file() {
+        if let Some(synctex_bin) = find_executable(tex_bin_dir, "synctex") {
+            let mut cmd = Command::new(synctex_bin);
+            cmd.current_dir(&canon_project);
+            cmd.args([
+                "edit",
+                "-o",
+                &format!("{page}:{pdf_x_pt:.2}:{pdf_y_pt:.2}:{}", main_pdf_abs.display()),
+            ]);
+            crate::configure_background_command(&mut cmd);
+
+            if let Ok(out) = crate::run_command_managed(cmd, Duration::from_secs(3), 64 * 1024) {
+                if out.status.is_some_and(|s| s.success()) {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let mut input_file: Option<String> = None;
+                    let mut line_num: Option<u32> = None;
+                    let mut col_num: Option<u32> = None;
+                    for raw in stdout.lines() {
+                        let line = raw.trim();
+                        if let Some(val) = line.strip_prefix("Input:") {
+                            input_file = resolve_synctex_input_rel(val, &canon_project);
+                        } else if let Some(val) = line.strip_prefix("Line:") {
+                            if let Ok(ln) = val.trim().parse::<u32>() {
+                                if ln > 0 {
+                                    line_num = Some(ln);
+                                }
+                            }
+                        } else if let Some(val) = line.strip_prefix("Column:") {
+                            if let Ok(c) = val.trim().parse::<i32>() {
+                                if c > 0 {
+                                    col_num = Some(c as u32);
+                                }
+                            }
+                        }
+                    }
+
+                    if let (Some(rel), Some(ln)) = (input_file, line_num) {
+                        let trimmed_sel = selected_text.trim();
+                        if trimmed_sel.len() >= 4 {
+                            let refined_local = safe_resolve_project_path(&canon_project, &rel)
+                                .ok()
+                                .and_then(|abs| refine_line_in_file(&abs, ln, trimmed_sel));
+                            if let Some(matched_ln) = refined_local {
+                                return Ok(Some(PdfSyncTarget {
+                                    file: rel,
+                                    line: matched_ln,
+                                    column: col_num,
+                                    matched_text: Some(trimmed_sel.to_string()),
+                                    method: "synctex".to_string(),
+                                }));
+                            }
+                            if let Some(text_hit) = search_project_tex_for_text(
+                                &canon_project,
+                                &cfg.main_file,
+                                trimmed_sel,
+                            ) {
+                                return Ok(Some(text_hit));
+                            }
+                        }
+
+                        return Ok(Some(PdfSyncTarget {
+                            file: rel,
+                            line: ln,
+                            column: col_num,
+                            matched_text: if trimmed_sel.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed_sel.to_string())
+                            },
+                            method: "synctex".to_string(),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(search_project_tex_for_text(
+        &canon_project,
+        &cfg.main_file,
+        selected_text,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,5 +1192,59 @@ Running 'lualatex -interaction=nonstopmode -halt-on-error -file-line-error -no-s
             res.raw_log
         );
         assert!(res.has_pdf);
+    }
+
+    #[test]
+    fn synctex_and_text_search_resolve_pdf_selection_back_to_tex_line() {
+        let proj = tempdir().unwrap();
+        let lock_dir = tempdir().unwrap();
+        let lock_path = lock_dir.path().join("texlive.lock");
+
+        create_project_from_template(proj.path(), "SyncTeX Verification").unwrap();
+        let res = compile_project(proj.path(), None, None, &lock_path).unwrap();
+        assert!(res.success, "Expected clean compile: {}", res.raw_log);
+
+        // 1. Coordinate-only SyncTeX lookup (double-click without text)
+        let coord_target = resolve_pdf_to_latex_source(
+            proj.path(),
+            None,
+            1,
+            140.0,
+            450.0,
+            "",
+        )
+        .unwrap()
+        .expect("Expected coordinate SyncTeX target");
+        assert!(coord_target.file.ends_with(".tex"));
+        assert!(coord_target.line >= 1);
+
+        // 2. Selected-text lookup locates exact file + line even if coordinates point elsewhere
+        let target = resolve_pdf_to_latex_source(
+            proj.path(),
+            None,
+            1,
+            140.0,
+            450.0,
+            "deterministic convergence diagnostics",
+        )
+        .unwrap()
+        .expect("Expected PDF-to-source sync target");
+        assert_eq!(target.file, "sections/introduction.tex");
+        assert_eq!(target.line, 4);
+
+        // 3. Direct text-search fallback on an out-of-range coordinate
+        let fallback = resolve_pdf_to_latex_source(
+            proj.path(),
+            None,
+            999,
+            0.0,
+            0.0,
+            "monotonic residual decay",
+        )
+        .unwrap()
+        .expect("Expected text-search fallback target");
+        assert_eq!(fallback.file, "sections/results.tex");
+        assert_eq!(fallback.line, 4);
+        assert_eq!(fallback.method, "text-search");
     }
 }

@@ -63,11 +63,21 @@ body {
 }
 
 .app-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
   font-weight: 700;
   font-size: 14px;
   letter-spacing: -0.01em;
   color: var(--text-primary);
   margin-inline-end: 6px;
+}
+
+.app-title-icon {
+  inline-size: 20px;
+  block-size: 20px;
+  border-radius: 5px;
+  flex-shrink: 0;
 }
 
 button,
@@ -246,6 +256,13 @@ button.danger {
 
 .resizer-h:hover {
   background: var(--accent);
+}
+
+.split-drag-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: transparent;
 }
 
 /* File tree */
@@ -514,12 +531,57 @@ button.danger {
   align-items: center;
   margin-inline: auto;
   gap: 4px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 720px;
+}
+
+.pdf-page-slot {
+  position: relative;
+  background: #fff;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  user-select: text;
 }
 
 .pdf-page-canvas {
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
   background: #fff;
   display: block;
+}
+
+.textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  line-height: 1;
+  text-align: initial;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  z-index: 2;
+}
+
+.textLayer span,
+.textLayer br {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  font-size: calc(var(--total-scale-factor, 1) * var(--font-height, 12px));
+}
+
+.textLayer ::selection {
+  background: rgba(59, 130, 246, 0.35);
+}
+
+.sync-highlight-line {
+  background: rgba(56, 189, 248, 0.22);
+  border-inline-start: 3px solid #38bdf8;
+}
+
+.sync-highlight-glyph {
+  background: #38bdf8;
+  inline-size: 4px !important;
 }
 
 .pdf-page-label {

@@ -2,7 +2,7 @@
 
 # LaTeX Manuscript Editor
 
-**A Linux-first, offline-capable LaTeX desktop IDE & AI writing studio for researchers**
+**A Linux & Windows, offline-capable LaTeX desktop IDE & AI writing studio for researchers** — *Developed by **Ravi@DIT***
 
 Built with **Rust** · **Tauri v2** · **Leptos (WASM)** · **Monaco Editor** · **PDF.js** · **Bubblewrap**
 
@@ -38,10 +38,14 @@ Every file edit proposed by the AI uses strict targeted diff hunks (`===SEARCH==
 - **Diagnostics "Fix with AI"**: Click **Fix with AI** next to any build error or warning to propose a minimal hunk patch, preview word-level diffs, and **Approve, Apply & Rebuild PDF**.
 - **Strict Hunk Patching & `DATA_LOSS_GUARD`**: Rejects stale selections changed while the AI was generating and prevents snippet suggestions from wiping out surrounding manuscript text.
 
-### ⚡ Sandboxed Compilation & Security
+### ⚡ Sandboxed Compilation, PDF Sync & Live Grammar Assist
+- **PDF-to-LaTeX Source Sync (`-synctex=1` + Text Search)**: Double-click anywhere on the rendered PDF or select a passage in the PDF preview to jump directly to and highlight the matching `.tex` file and line in Monaco Editor.
+- **Live Grammar & LaTeX Autocomplete**: Inline suggestions while typing cover English grammar/style fixes (`a`/`an`, subject-verb agreement, formal phrasing, common typos), project BibTeX keys (`\cite{...}`), manuscript `\label`s (`\ref{...}` / `\eqref{...}`), and LaTeX environments/commands.
 - **Bubblewrap Network & Filesystem Isolation**: Runs `latexmk` (`pdfLaTeX`, `XeLaTeX`, `LuaLaTeX` + `Biber`/`BibTeX`) inside `bwrap --unshare-net` with read-only host TeX Live bindings, writable access scoped strictly to the project directory, and `-no-shell-escape` enforced by default—falling back cleanly to TeX-restricted mode (`openin_any=p`, `openout_any=p`) when user namespaces are disabled.
-- **Smart Diagnostics**: Parses clickable `file:line` errors, missing packages (`File '*.sty' not found`), missing fonts, external helper requirements (`pygmentize`, `inkscape`, `gnuplot`, `asy`), and early `bwrap`/`latexmk` stderr failures.
+- **Smart Diagnostics & Process Safety**: Parses clickable `file:line` errors, missing packages (`File '*.sty' not found`), missing fonts, external helper requirements (`pygmentize`, `inkscape`, `gnuplot`, `asy`), and enforces compiler/updater timeouts and process-tree cleanup on window close.
 - **Preserved Last-Good PDF**: Failed builds keep the last valid PDF visible in the auto-fit PDF.js preview pane.
+
+See [CHANGELOG.md](CHANGELOG.md) for full release history and version notes.
 
 ---
 

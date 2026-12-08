@@ -1778,7 +1778,7 @@ dependencies = [
 
 [[package]]
 name = "latex-manuscript-editor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1794,13 +1794,14 @@ dependencies = [
 
 [[package]]
 name = "latex_manuscript_core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
  "getrandom 0.4.3",
  "latex_manuscript_shared",
+ "libc",
  "regex",
  "reqwest 0.12.28",
  "serde",
@@ -1817,7 +1818,7 @@ dependencies = [
 
 [[package]]
 name = "latex_manuscript_shared"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1825,7 +1826,7 @@ dependencies = [
 
 [[package]]
 name = "latex_manuscript_updater"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",

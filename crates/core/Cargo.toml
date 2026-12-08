@@ -1,6 +1,6 @@
 [package]
 name = "latex_manuscript_core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -20,6 +20,9 @@ tokio = { version = "1", features = ["full"] }
 url = "2"
 walkdir = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

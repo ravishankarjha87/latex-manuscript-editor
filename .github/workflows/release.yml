@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build & publish (e.g. v0.1.0)"
+        description: "Release tag to build & publish (e.g. v0.2.0)"
         required: true
-        default: "v0.1.0"
+        default: "v0.2.0"
 
 permissions:
   contents: write
@@ -34,15 +34,33 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Create release if missing
+      - name: Create or update release with changelog notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
+          python3 - "$TAG" > release_notes.md <<'PY'
+          import re, sys
+          tag = sys.argv[1]
+          try:
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+          except FileNotFoundError:
+              text = ""
+          pattern = re.compile(rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+          m = pattern.search(text)
+          if m:
+              print(f"## What's Changed in {tag}\n")
+              print(m.group(1).strip())
+              print("\n---\nSee [CHANGELOG.md](CHANGELOG.md) and [README.md](README.md) for TeX Live / MiKTeX runtime prerequisites.")
+          else:
+              print("Cross-platform Linux & Windows installers for LaTeX Manuscript Editor. See CHANGELOG.md and README.md for details.")
+          PY
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "LaTeX Manuscript Editor $TAG" --notes-file release_notes.md
+          else
             gh release create "$TAG" \
               --title "LaTeX Manuscript Editor $TAG" \
-              --notes "Cross-platform Linux & Windows installers for LaTeX Manuscript Editor. See README.md for TeX Live / MiKTeX runtime prerequisites."
+              --notes-file release_notes.md
           fi
 
   build-and-release:

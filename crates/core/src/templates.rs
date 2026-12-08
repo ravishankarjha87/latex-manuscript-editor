@@ -204,7 +204,7 @@ fn detect_installed_class_files(specs: &[BuiltinTemplateSpec]) -> HashSet<String
     let mut cmd = Command::new(kpsewhich);
     cmd.args(&unique);
     crate::configure_background_command(&mut cmd);
-    if let Ok(out) = cmd.output() {
+    if let Ok(out) = crate::run_command_managed(cmd, Duration::from_secs(10), 256 * 1024) {
         let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout.lines() {
             let trimmed = line.trim();
@@ -936,6 +936,7 @@ async fn download_zip_to_temp(
 ) -> Result<(TempFileCleanup, std::path::PathBuf), ProjectError> {
     let resp = client
         .get(url)
+        .timeout(Duration::from_secs(30))
         .header("User-Agent", "LaTeX-Manuscript-Editor/0.1")
         .send()
         .await
@@ -998,10 +999,7 @@ pub async fn import_template_from_url(
     raw_url: &str,
     target_dir: &Path,
 ) -> Result<ProjectSummary, ProjectError> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::limited(8))
-        .build()
+    let client = crate::shared_http_client()
         .map_err(|e| ProjectError::Template(format!("HTTP client initialization failed: {e}")))?;
 
     let zip_candidates = match resolve_template_source_url(raw_url)? {
@@ -1009,6 +1007,7 @@ pub async fn import_template_from_url(
         ResolvedTemplateSource::OverleafGalleryPage(page_url) => {
             let resp = client
                 .get(&page_url)
+                .timeout(Duration::from_secs(30))
                 .header("User-Agent", "LaTeX-Manuscript-Editor/0.1")
                 .send()
                 .await

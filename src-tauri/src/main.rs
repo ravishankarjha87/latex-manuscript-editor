@@ -8,23 +8,25 @@ use latex_manuscript_core::{
     create_project_file, create_project_from_catalog_template, create_project_from_template,
     delete_project_file, detect_system_tex, ensure_valid_gemini_oauth_token, export_compiled_pdf,
     export_project_zip, extract_paper_outline, import_project_zip, import_template_from_url,
-    is_update_due, list_overleaf_template_catalog, list_project_files, load_or_init_config,
-    load_settings, open_project, open_url_in_browser, read_project_file, register_user_scheduler,
-    rename_project_file, run_ai_assist_with_plugin, run_ai_chat_with_plugin, run_update_cycle,
-    safe_resolve_project_path, save_settings, set_compiler_options, set_main_file,
-    set_updates_paused, start_gemini_oauth_login, user_home_dir, write_project_file,
-    AiPluginConfig, AppPaths, SystemTlmgrRunner,
+    is_shutdown_requested, is_update_due, list_overleaf_template_catalog, list_project_files,
+    load_or_init_config, load_settings, open_project, open_url_in_browser, read_project_file,
+    register_user_scheduler, rename_project_file, request_app_shutdown,
+    resolve_pdf_to_latex_source, run_ai_assist_with_plugin, run_ai_chat_with_plugin,
+    run_update_cycle, safe_resolve_project_path, save_settings, set_compiler_options,
+    set_main_file, set_updates_paused, start_gemini_oauth_login, user_home_dir,
+    write_project_file, AiPluginConfig, AppPaths, SystemTlmgrRunner,
 };
 use latex_manuscript_shared::{
     AiChatRequest, AiChatResponse, AiChatTurn, AiProviderKind, AiProviderStatus, AiRequest,
     AiResponse, AppSettings, BibBackend, CompileResult, Diagnostic, FileEntry, FileKind,
-    GeminiAuthMode, PatchHunk, ProjectConfig, ProjectFileContext, ProjectSummary,
-    TemplateCatalogItem, TexDetectionReport, TexEngine, UpdateRunResult,
+    GeminiAuthMode, PaperOutlineSummary, PatchHunk, PdfSyncTarget, ProjectConfig,
+    ProjectFileContext, ProjectSummary, TemplateCatalogItem, TexDetectionReport, TexEngine,
+    UpdateRunResult,
 };
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use tauri::State;
+use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 struct AppState {
@@ -48,25 +50,25 @@ fn updater_binary_path() -> PathBuf {
     PathBuf::from(bin_name)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_default_projects_dir() -> Result<String, String> {
     let dir = user_home_dir().join("Documents").join("LaTeX-Manuscripts");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.to_string_lossy().to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_project_cmd(target_dir: String, project_name: String) -> Result<ProjectSummary, String> {
     create_project_from_template(PathBuf::from(&target_dir).as_path(), &project_name)
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_template_catalog_cmd() -> Vec<TemplateCatalogItem> {
     list_overleaf_template_catalog()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_project_from_catalog_cmd(
     template_id: String,
     target_dir: String,
@@ -90,7 +92,7 @@ async fn import_template_from_url_cmd(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_project_zip_cmd(zip_path: String, target_dir: String) -> Result<ProjectSummary, String> {
     import_project_zip(
         PathBuf::from(&zip_path).as_path(),
@@ -99,22 +101,22 @@ fn import_project_zip_cmd(zip_path: String, target_dir: String) -> Result<Projec
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_project_cmd(project_dir: String) -> Result<ProjectSummary, String> {
     open_project(PathBuf::from(&project_dir).as_path()).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_project_files_cmd(project_dir: String) -> Result<Vec<FileEntry>, String> {
     list_project_files(PathBuf::from(&project_dir).as_path()).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_project_file_cmd(project_dir: String, rel_path: String) -> Result<String, String> {
     read_project_file(PathBuf::from(&project_dir).as_path(), &rel_path).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn write_project_file_cmd(
     project_dir: String,
     rel_path: String,
@@ -124,7 +126,7 @@ fn write_project_file_cmd(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn create_project_file_cmd(
     project_dir: String,
     rel_path: String,
@@ -140,7 +142,7 @@ fn create_project_file_cmd(
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn rename_project_file_cmd(
     project_dir: String,
     old_rel: String,
@@ -150,17 +152,17 @@ fn rename_project_file_cmd(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_project_file_cmd(project_dir: String, rel_path: String) -> Result<(), String> {
     delete_project_file(PathBuf::from(&project_dir).as_path(), &rel_path).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_main_file_cmd(project_dir: String, rel_path: String) -> Result<ProjectConfig, String> {
     set_main_file(PathBuf::from(&project_dir).as_path(), &rel_path).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_compiler_options_cmd(
     project_dir: String,
     engine: TexEngine,
@@ -192,7 +194,7 @@ async fn compile_project_cmd(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_compiled_pdf_base64_cmd(project_dir: String) -> Result<Option<String>, String> {
     let proj = PathBuf::from(&project_dir);
     let cfg = load_or_init_config(&proj).map_err(|e| e.to_string())?;
@@ -203,7 +205,61 @@ fn read_compiled_pdf_base64_cmd(project_dir: String) -> Result<Option<String>, S
     Ok(Some(base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+fn read_compiled_pdf_bytes_cmd(project_dir: String) -> Result<tauri::ipc::Response, String> {
+    let proj = PathBuf::from(&project_dir);
+    let cfg = load_or_init_config(&proj).map_err(|e| e.to_string())?;
+    let Some(pdf_path) = compiled_pdf_path(&proj, &cfg) else {
+        return Ok(tauri::ipc::Response::new(Vec::new()));
+    };
+    let bytes = fs::read(pdf_path).map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command(async)]
+fn sync_pdf_to_source_cmd(
+    state: State<'_, AppState>,
+    project_dir: String,
+    page: u32,
+    pdf_x_pt: f64,
+    pdf_y_pt: f64,
+    selected_text: String,
+) -> Result<Option<PdfSyncTarget>, String> {
+    let settings = load_settings(&state.paths).map_err(|e| e.to_string())?;
+    let (bin_dir, _) = active_tex_paths(&settings);
+    resolve_pdf_to_latex_source(
+        PathBuf::from(&project_dir).as_path(),
+        bin_dir.as_deref(),
+        page,
+        pdf_x_pt,
+        pdf_y_pt,
+        &selected_text,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+fn get_project_symbols_cmd(project_dir: String) -> Result<PaperOutlineSummary, String> {
+    let proj = PathBuf::from(&project_dir);
+    let entries = list_project_files(&proj).map_err(|e| e.to_string())?;
+    let mut files_ctx = Vec::new();
+    for e in entries {
+        if e.is_dir {
+            continue;
+        }
+        if matches!(e.kind, FileKind::Tex | FileKind::Bib) {
+            if let Ok(content) = read_project_file(&proj, &e.path) {
+                files_ctx.push(ProjectFileContext {
+                    path: e.path,
+                    content,
+                });
+            }
+        }
+    }
+    Ok(extract_paper_outline(&files_ctx))
+}
+
+#[tauri::command(async)]
 fn export_project_zip_cmd(project_dir: String, output_zip_path: String) -> Result<(), String> {
     export_project_zip(
         PathBuf::from(&project_dir).as_path(),
@@ -212,7 +268,7 @@ fn export_project_zip_cmd(project_dir: String, output_zip_path: String) -> Resul
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_compiled_pdf_cmd(project_dir: String, output_pdf_path: String) -> Result<(), String> {
     export_compiled_pdf(
         PathBuf::from(&project_dir).as_path(),
@@ -256,7 +312,7 @@ async fn run_ai_assist_cmd(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_ai_enabled_cmd(
     state: State<'_, AppState>,
     enabled: bool,
@@ -360,7 +416,7 @@ async fn run_ai_chat_cmd(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn apply_chat_file_edit_cmd(
     project_dir: String,
     file_path: String,
@@ -412,7 +468,7 @@ async fn start_gemini_oauth_login_cmd(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn sign_out_gemini_oauth_cmd(state: State<'_, AppState>) -> Result<AppSettings, String> {
     let mut settings = load_settings(&state.paths).map_err(|e| e.to_string())?;
     settings.gemini_oauth_access_token.clear();
@@ -422,7 +478,7 @@ fn sign_out_gemini_oauth_cmd(state: State<'_, AppState>) -> Result<AppSettings, 
     Ok(settings)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_external_url_cmd(url: String) -> Result<(), String> {
     let allowed = url == "https://aistudio.google.com/apikey"
         || url == "https://console.cloud.google.com/apis/credentials"
@@ -433,7 +489,7 @@ fn open_external_url_cmd(url: String) -> Result<(), String> {
     open_url_in_browser(&url)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn verify_and_apply_ai_edit_cmd(
     current_document: String,
     start_offset: usize,
@@ -451,12 +507,12 @@ fn verify_and_apply_ai_edit_cmd(
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_settings_cmd(state: State<'_, AppState>) -> Result<AppSettings, String> {
     load_settings(&state.paths).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_settings_cmd(
     state: State<'_, AppState>,
     settings: AppSettings,
@@ -465,12 +521,12 @@ fn save_settings_cmd(
     Ok(settings)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn detect_system_tex_cmd() -> TexDetectionReport {
     detect_system_tex()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn setup_app_managed_tex_cmd(
     state: State<'_, AppState>,
     install_dir: Option<String>,
@@ -493,7 +549,7 @@ fn setup_app_managed_tex_cmd(
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn register_scheduler_cmd(
     state: State<'_, AppState>,
     interval_seconds: u64,
@@ -514,7 +570,7 @@ async fn check_updates_now_cmd(state: State<'_, AppState>) -> Result<UpdateRunRe
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn toggle_pause_updates_cmd(
     state: State<'_, AppState>,
     paused: bool,
@@ -581,15 +637,18 @@ fn main() {
     // Non-blocking startup catch-up check for missed scheduled updates
     let startup_paths = paths.clone();
     std::thread::spawn(move || {
+        if is_shutdown_requested() {
+            return;
+        }
         if let Ok(settings) = load_settings(&startup_paths) {
-            if is_update_due(&settings, Utc::now()) {
+            if !is_shutdown_requested() && is_update_due(&settings, Utc::now()) {
                 let runner = SystemTlmgrRunner;
                 let _ = run_update_cycle(&startup_paths, &runner, false, Utc::now());
             }
         }
     });
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState { paths })
         .invoke_handler(tauri::generate_handler![
@@ -610,6 +669,9 @@ fn main() {
             set_compiler_options_cmd,
             compile_project_cmd,
             read_compiled_pdf_base64_cmd,
+            read_compiled_pdf_bytes_cmd,
+            sync_pdf_to_source_cmd,
+            get_project_symbols_cmd,
             export_project_zip_cmd,
             export_compiled_pdf_cmd,
             check_ai_status_cmd,
@@ -633,6 +695,40 @@ fn main() {
             save_zip_dialog_cmd,
             save_pdf_dialog_cmd,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running LaTeX Manuscript Editor");
+        .build(tauri::generate_context!())
+        .expect("error while building LaTeX Manuscript Editor");
+
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::CloseRequested { .. },
+            ..
+        } => {
+            if label == "main" {
+                request_app_shutdown();
+                for (win_label, win) in app_handle.webview_windows() {
+                    if win_label != "main" {
+                        let _ = win.close();
+                    }
+                }
+            }
+        }
+        tauri::RunEvent::WindowEvent {
+            event: tauri::WindowEvent::Destroyed,
+            ..
+        } => {
+            if app_handle.webview_windows().is_empty() {
+                request_app_shutdown();
+            }
+        }
+        tauri::RunEvent::ExitRequested { .. } => {
+            request_app_shutdown();
+        }
+        tauri::RunEvent::Exit => {
+            request_app_shutdown();
+            app_handle.cleanup_before_exit();
+            std::process::exit(0);
+        }
+        _ => {}
+    });
 }

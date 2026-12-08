@@ -9,24 +9,23 @@ use latex_manuscript_shared::{
     DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, DEFAULT_OPENAI_BASE_URL,
 };
 use leptos::prelude::*;
-use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
-use std::rc::Rc;
 use tauri_api::{
     apply_chat_file_edit, check_ai_status, check_updates_now, compile_project,
     create_project_file, create_project_from_catalog, delete_project_file, detect_system_tex,
-    export_compiled_pdf, export_project_zip, get_default_projects_dir, get_settings,
-    import_project_zip, import_template_from_url, list_project_files, list_template_catalog,
-    monaco_apply_content_preserving_undo, monaco_get_content,
-    monaco_get_selection_info, monaco_mount_into, monaco_on_change, monaco_on_selection_change,
-    monaco_reveal_line, monaco_set_content, monaco_trigger_find_replace, monaco_trigger_redo,
-    monaco_trigger_undo, open_external_url, open_project, pdf_get_zoom, pdf_load_from_base64,
-    pdf_set_zoom,
-    pick_folder_dialog, pick_zip_dialog, read_compiled_pdf_base64, read_project_file,
+    export_compiled_pdf, export_project_zip, get_default_projects_dir, get_project_symbols,
+    get_settings, import_project_zip, import_template_from_url, list_project_files,
+    list_template_catalog, monaco_apply_content_preserving_undo, monaco_cancel_pending_autosave,
+    monaco_get_content, monaco_get_selection_info, monaco_mount_into, monaco_on_autosave,
+    monaco_on_dirty, monaco_on_selection_change, monaco_reveal_and_highlight_line,
+    monaco_reveal_line, monaco_set_content, monaco_set_project_symbols,
+    monaco_trigger_find_replace, monaco_trigger_redo, monaco_trigger_undo, open_external_url,
+    open_project, pdf_get_zoom, pdf_load_from_base64, pdf_load_from_project,
+    pdf_on_sync_to_source, pdf_set_zoom, pick_folder_dialog, pick_zip_dialog, read_project_file,
     register_scheduler, rename_project_file, run_ai_assist, run_ai_chat, save_pdf_dialog,
     save_settings, save_zip_dialog, set_ai_enabled as set_ai_enabled_cmd, set_compiler_options,
     set_main_file, setup_app_managed_tex, sign_out_gemini_oauth, start_gemini_oauth_login,
-    toggle_pause_updates, verify_and_apply_ai_edit, write_project_file,
+    sync_pdf_to_source, toggle_pause_updates, verify_and_apply_ai_edit, write_project_file,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -192,7 +191,7 @@ fn App() -> impl IntoView {
     let (draft_target, set_draft_target) = signal(AiActionKind::DraftAbstract);
     let (notes_input, set_notes_input) = signal(String::new());
     let (reviewer_comment, set_reviewer_comment) = signal(String::new());
-    let (selection_preview, set_selection_preview) = signal(String::new());
+    let (selection_char_count, set_selection_char_count) = signal(0_usize);
     let (selection_lines, set_selection_lines) = signal(Option::<(u32, u32)>::None);
     let (ai_response, set_ai_response) = signal(Option::<AiResponse>::None);
     let (selection_review, set_selection_review) = signal(Option::<SelectionChangedReview>::None);
@@ -220,6 +219,7 @@ fn App() -> impl IntoView {
     let new_file_dialog_ref = NodeRef::<leptos::html::Dialog>::new();
     let rename_file_dialog_ref = NodeRef::<leptos::html::Dialog>::new();
     let (new_proj_name, set_new_proj_name) = signal("Journal Manuscript".to_string());
+    let (default_projects_dir, set_default_projects_dir) = signal(String::new());
     let (new_proj_dir, set_new_proj_dir) = signal(String::new());
     let (template_catalog, set_template_catalog) = signal(Vec::<TemplateCatalogItem>::new());
     let (selected_template_id, set_selected_template_id) = signal("generic-manuscript".to_string());
@@ -235,19 +235,13 @@ fn App() -> impl IntoView {
     let (rename_old_path, set_rename_old_path) = signal(String::new());
     let (rename_new_path, set_rename_new_path) = signal(String::new());
 
-    // Autosave debounce generation counter
-    let autosave_gen = Rc::new(Cell::new(0_u64));
-
     let refresh_pdf = move |proj_dir: String| {
         spawn_local(async move {
-            match read_compiled_pdf_base64(&proj_dir).await {
-                Ok(Some(b64)) => {
-                    if pdf_load_from_base64(&b64, "pdf-preview-container").await.is_ok() {
+            match pdf_load_from_project(&proj_dir, "pdf-preview-container").await {
+                Ok(pages) => {
+                    if pages > 0 {
                         set_pdf_zoom.set(pdf_get_zoom());
                     }
-                }
-                Ok(None) => {
-                    let _ = pdf_load_from_base64("", "pdf-preview-container").await;
                 }
                 Err(e) => {
                     set_status_banner.set(Some((true, format!("PDF load error: {e}"))));
@@ -258,6 +252,21 @@ fn App() -> impl IntoView {
 
     let open_file_in_editor = move |proj_dir: String, rel_path: String, line: Option<u32>| {
         spawn_local(async move {
+            // Flush unsaved buffer before switching files so debounced edits aren't lost
+            if save_status.get_untracked() == "Unsaved..." {
+                if let (Some(cur_proj), Some(cur_rel)) =
+                    (project.get_untracked(), active_file.get_untracked())
+                {
+                    if cur_proj.root_dir == proj_dir && cur_rel != rel_path {
+                        monaco_cancel_pending_autosave();
+                        let buf = monaco_get_content();
+                        let _ = write_project_file(&cur_proj.root_dir, &cur_rel, &buf).await;
+                    }
+                }
+            } else {
+                monaco_cancel_pending_autosave();
+            }
+
             match read_project_file(&proj_dir, &rel_path).await {
                 Ok(content) => {
                     set_active_file.set(Some(rel_path.clone()));
@@ -275,6 +284,56 @@ fn App() -> impl IntoView {
         });
     };
 
+    let sync_to_source_location =
+        move |proj_dir: String, rel_path: String, line: u32, matched_text: Option<String>| {
+            let norm_target = rel_path.trim_start_matches("./").replace('\\', "/");
+            let current_active = active_file
+                .get_untracked()
+                .map(|a| a.trim_start_matches("./").replace('\\', "/"));
+            let hint_text = matched_text.unwrap_or_default();
+            if current_active.as_deref() == Some(norm_target.as_str()) {
+                monaco_reveal_and_highlight_line(line, &hint_text);
+                return;
+            }
+            spawn_local(async move {
+                if save_status.get_untracked() == "Unsaved..." {
+                    if let (Some(cur_proj), Some(cur_rel)) =
+                        (project.get_untracked(), active_file.get_untracked())
+                    {
+                        if cur_proj.root_dir == proj_dir && cur_rel != norm_target {
+                            monaco_cancel_pending_autosave();
+                            let buf = monaco_get_content();
+                            let _ = write_project_file(&cur_proj.root_dir, &cur_rel, &buf).await;
+                        }
+                    }
+                } else {
+                    monaco_cancel_pending_autosave();
+                }
+
+                match read_project_file(&proj_dir, &norm_target).await {
+                    Ok(content) => {
+                        set_active_file.set(Some(norm_target.clone()));
+                        monaco_set_content(&content, &norm_target);
+                        set_save_status.set("Saved".to_string());
+                        TimeoutFuture::new(35).await;
+                        monaco_reveal_and_highlight_line(line, &hint_text);
+                    }
+                    Err(e) => {
+                        set_status_banner
+                            .set(Some((true, format!("Could not open {norm_target}: {e}"))));
+                    }
+                }
+            });
+        };
+
+    let refresh_project_symbols = move |proj_dir: String| {
+        spawn_local(async move {
+            if let Ok(outline) = get_project_symbols(&proj_dir).await {
+                monaco_set_project_symbols(&outline);
+            }
+        });
+    };
+
     let load_project_into_ui = move |summary: ProjectSummary| {
         let root = summary.root_dir.clone();
         let main_file = summary.config.main_file.clone();
@@ -283,6 +342,7 @@ fn App() -> impl IntoView {
         set_compile_result.set(None);
         set_pdf_stale.set(false);
         open_file_in_editor(root.clone(), main_file, None);
+        refresh_project_symbols(root.clone());
         if has_pdf {
             refresh_pdf(root);
         } else {
@@ -314,48 +374,91 @@ fn App() -> impl IntoView {
     Effect::new(move |_| {
         monaco_mount_into("monaco-editor-host");
 
-        let autosave_counter = autosave_gen.clone();
-        let change_cb = Closure::wrap(Box::new(move |new_val: String| {
+        let dirty_cb = Closure::wrap(Box::new(move || {
+            if project.get_untracked().is_some() && active_file.get_untracked().is_some() {
+                set_save_status.set("Unsaved...".to_string());
+            }
+        }) as Box<dyn FnMut()>);
+        monaco_on_dirty(dirty_cb.as_ref().unchecked_ref());
+        dirty_cb.forget();
+
+        let autosave_cb = Closure::wrap(Box::new(move |new_val: String| {
             let Some(proj) = project.get_untracked() else {
                 return;
             };
             let Some(rel) = active_file.get_untracked() else {
                 return;
             };
-            set_save_status.set("Unsaved...".to_string());
-            let next_gen = autosave_counter.get().wrapping_add(1);
-            autosave_counter.set(next_gen);
-            let counter_check = autosave_counter.clone();
             let root = proj.root_dir;
             spawn_local(async move {
-                TimeoutFuture::new(1100).await;
-                if counter_check.get() != next_gen {
-                    return;
-                }
                 match write_project_file(&root, &rel, &new_val).await {
                     Ok(()) => set_save_status.set("Autosaved".to_string()),
                     Err(e) => set_save_status.set(format!("Save error: {e}")),
                 }
             });
         }) as Box<dyn FnMut(String)>);
-        monaco_on_change(change_cb.as_ref().unchecked_ref());
-        change_cb.forget();
+        monaco_on_autosave(autosave_cb.as_ref().unchecked_ref());
+        autosave_cb.forget();
 
         let sel_cb = Closure::wrap(Box::new(move |val: wasm_bindgen::JsValue| {
-            if let Ok(info) = serde_wasm_bindgen::from_value::<tauri_api::SelectionInfo>(val) {
-                set_selection_lines.set(if info.text.is_empty() {
+            if let Ok(info) = serde_wasm_bindgen::from_value::<tauri_api::SelectionSummary>(val) {
+                set_selection_lines.set(if !info.has_selection {
                     None
                 } else {
                     Some((info.start_line, info.end_line))
                 });
-                set_selection_preview.set(info.text);
+                set_selection_char_count.set(info.selected_length);
             }
         }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
         monaco_on_selection_change(sel_cb.as_ref().unchecked_ref());
         sel_cb.forget();
 
+        let pdf_sync_cb = Closure::wrap(Box::new(move |val: wasm_bindgen::JsValue| {
+            let Ok(ev) = serde_wasm_bindgen::from_value::<tauri_api::PdfSyncEvent>(val) else {
+                return;
+            };
+            let Some(proj) = project.get_untracked() else {
+                return;
+            };
+            let root = proj.root_dir;
+            spawn_local(async move {
+                match sync_pdf_to_source(
+                    &root,
+                    ev.page,
+                    ev.pdf_x_pt,
+                    ev.pdf_y_pt,
+                    &ev.selected_text,
+                )
+                .await
+                {
+                    Ok(Some(target)) => {
+                        let msg = format!(
+                            "Synced PDF -> {}:{} ({})",
+                            target.file, target.line, target.method
+                        );
+                        sync_to_source_location(root, target.file, target.line, target.matched_text);
+                        set_status_banner.set(Some((false, msg)));
+                    }
+                    Ok(None) => {
+                        if !ev.selected_text.is_empty() {
+                            set_status_banner.set(Some((
+                                true,
+                                "Could not match that PDF selection to a .tex line (try recompiling PDF for SyncTeX).".to_string(),
+                            )));
+                        }
+                    }
+                    Err(e) => {
+                        set_status_banner.set(Some((true, format!("PDF sync failed: {e}"))));
+                    }
+                }
+            });
+        }) as Box<dyn FnMut(wasm_bindgen::JsValue)>);
+        pdf_on_sync_to_source(pdf_sync_cb.as_ref().unchecked_ref());
+        pdf_sync_cb.forget();
+
         spawn_local(async move {
             if let Ok(def_dir) = get_default_projects_dir().await {
+                set_default_projects_dir.set(def_dir.clone());
                 set_new_proj_dir.set(format!("{def_dir}/journal_manuscript"));
             }
             if let Ok(s) = get_settings().await {
@@ -396,6 +499,7 @@ fn App() -> impl IntoView {
     // Save current buffer helper before compile/export
     let flush_current_file = move || async move {
         if let (Some(proj), Some(rel)) = (project.get_untracked(), active_file.get_untracked()) {
+            monaco_cancel_pending_autosave();
             let content = monaco_get_content();
             let _ = write_project_file(&proj.root_dir, &rel, &content).await;
             set_save_status.set("Saved".to_string());
@@ -419,7 +523,8 @@ fn App() -> impl IntoView {
                     set_pdf_stale.set(!ok && has_pdf);
                     set_compile_result.set(Some(res));
                     if ok && pdf_updated {
-                        refresh_pdf(root);
+                        refresh_pdf(root.clone());
+                        refresh_project_symbols(root);
                         set_status_banner
                             .set(Some((false, "Compilation succeeded; PDF updated.".to_string())));
                     } else if !ok && has_pdf {
@@ -816,14 +921,25 @@ fn App() -> impl IntoView {
     };
 
     view! {
-        <div
-            class="app-shell"
-            on:pointermove=on_workspace_pointer_move
-            on:pointerup=on_workspace_pointer_up
-        >
+        <div class="app-shell">
+            {move || dragging_split.get().map(|kind| {
+                let cursor = if kind == "log" { "row-resize" } else { "col-resize" };
+                view! {
+                    <div
+                        class="split-drag-overlay"
+                        style:cursor=cursor
+                        on:pointermove=on_workspace_pointer_move
+                        on:pointerup=on_workspace_pointer_up
+                        on:pointercancel=on_workspace_pointer_up
+                    ></div>
+                }
+            })}
             // TOP TOOLBAR
             <header class="top-toolbar">
-                <span class="app-title">"LaTeX Manuscript Editor"</span>
+                <span class="app-title">
+                    <img src="/icon.png" alt="" class="app-title-icon" />
+                    <span>"LaTeX Manuscript Editor"</span>
+                </span>
                 <div class="toolbar-group">
                     <button
                         type="button"
@@ -1433,7 +1549,7 @@ fn App() -> impl IntoView {
                                                 ></textarea>
                                                 <div class="row-inline">
                                                     <span class="mono" style="color:var(--text-secondary);">
-                                                        {move || format!("Selected chars: {}", selection_preview.get().chars().count())}
+                                                        {move || format!("Selected chars: {}", selection_char_count.get())}
                                                     </span>
                                                     <button type="button" class="primary" disabled=move || ai_busy.get() on:click=move |_| launch_ai_action(AiActionKind::ReviewerRevision)>"Generate Edit + Reviewer Response"</button>
                                                 </div>
@@ -1898,6 +2014,7 @@ fn App() -> impl IntoView {
                     <div class="pane-header">
                         <div class="toolbar-group">
                             <span>"PDF Preview"</span>
+                            <span class="badge muted" title="Select text or double-click anywhere on the PDF to jump to the matching LaTeX source line">"Double-click / Select -> LaTeX"</span>
                             {move || if pdf_stale.get() {
                                 view! { <span class="badge" style="background:#b45309;">"Last Successful PDF"</span> }.into_any()
                             } else {
@@ -1951,7 +2068,7 @@ fn App() -> impl IntoView {
                             TexDistributionMode::AppManaged => "App-managed TeX Live",
                             TexDistributionMode::SystemOs => "OS-managed TeX Live",
                         };
-                        format!("{mode} · No shell-escape · Network isolated")
+                        format!("{mode} · No shell-escape · Network isolated · Developed by Ravi@DIT")
                     }}
                 </span>
             </footer>
@@ -2169,11 +2286,10 @@ fn App() -> impl IntoView {
                             on:input=move |ev| {
                                 let name = event_target_value(&ev);
                                 set_new_proj_name.set(name.clone());
-                                spawn_local(async move {
-                                    if let Ok(base) = get_default_projects_dir().await {
-                                        set_new_proj_dir.set(format!("{base}/{}", sanitize_slug(&name)));
-                                    }
-                                });
+                                let base = default_projects_dir.get_untracked();
+                                if !base.is_empty() {
+                                    set_new_proj_dir.set(format!("{base}/{}", sanitize_slug(&name)));
+                                }
                             }
                         />
                     </div>
@@ -2351,7 +2467,12 @@ fn App() -> impl IntoView {
             // SETTINGS & WEEKLY PACKAGE UPDATER MODAL
             <dialog node_ref=settings_dialog_ref aria-labelledby="settings-title">
                 <div class="dialog-header">
-                    <h1 id="settings-title">"Settings: TeX Live, Weekly Updates & AI Plugins"</h1>
+                    <div>
+                        <h1 id="settings-title">"Settings: TeX Live, Weekly Updates & AI Plugins"</h1>
+                        <div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">
+                            "LaTeX Manuscript Editor · Developed by Ravi@DIT"
+                        </div>
+                    </div>
                     <button type="button" on:click=move |_| { if let Some(d) = settings_dialog_ref.get() { d.close(); } }>"Close"</button>
                 </div>
                 <div class="dialog-body">
